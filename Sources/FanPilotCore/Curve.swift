@@ -17,9 +17,9 @@ public enum Profile: String, CaseIterable, Codable, Sendable, Identifiable {
 
     public var summary: String {
         switch self {
-        case .quieter: "68 °C 起转 · 优先低噪"
-        case .balanced: "65 °C 起转 · 80 °C 约 2,000 RPM"
-        case .cooler: "62 °C 起转 · 优先压温"
+        case .quieter: "优先低噪"
+        case .balanced: "80 °C 约 2,000 RPM"
+        case .cooler: "优先压温"
         }
     }
 

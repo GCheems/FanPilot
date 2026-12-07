@@ -240,11 +240,6 @@ struct HistoryView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
             }
-            if metric == .temperature {
-                Text("· \(Int(curveStartTemperature))° 起转")
-                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(.tertiary)
-            }
         }
     }
 

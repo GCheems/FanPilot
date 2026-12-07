@@ -125,7 +125,7 @@ struct MonitorView: View {
             return "正在核对 1,800 RPM 响应"
         }
         if model.isAdaptiveActive {
-            return "\(model.profile.name)曲线 · \(Int(model.profile.startTemperature))° 起转"
+            return "\(model.profile.name)曲线"
         }
         if let sample = displayedSample, !sample.identity.model.isEmpty {
             let identity = sample.identity
