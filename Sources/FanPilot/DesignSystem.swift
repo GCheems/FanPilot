@@ -1,0 +1,288 @@
+import AppKit
+import FanPilotCore
+import SwiftUI
+
+enum PilotTheme {
+    static let warningAmber = Color(nsColor: .systemOrange)
+    static let alertRed = Color(nsColor: .systemRed)
+    static let nominalGreen = Color(nsColor: .systemGreen)
+
+    static func temperatureColor(_ value: Double) -> Color {
+        if value >= 88 { return alertRed }
+        if value >= 80 { return warningAmber }
+        return .primary
+    }
+
+    static func statusTint(phase: ControlPhase, fanMode: UInt8?) -> Color {
+        switch phase {
+        case .probing: warningAmber
+        case .armed, .controlling: .accentColor
+        case .recovery: alertRed
+        case .automatic, .blocked:
+            fanMode == 1 ? warningAmber : .secondary
+        }
+    }
+}
+
+struct PilotCardSurface: ViewModifier {
+    var cornerRadius: CGFloat = 20
+    var tint: Color? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background {
+                ZStack {
+                    shape.fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.045)
+                            : Color.black.opacity(0.032)
+                    )
+                    if let tint {
+                        shape.fill(tint.opacity(colorScheme == .dark ? 0.11 : 0.07))
+                    }
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color.white.opacity(0.14), Color.white.opacity(0.04), Color.white.opacity(0.08)]
+                            : [Color.white.opacity(0.75), Color.black.opacity(0.06), Color.white.opacity(0.45)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.65
+                )
+            }
+    }
+}
+
+extension View {
+    func pilotCard(cornerRadius: CGFloat = 20, tint: Color? = nil) -> some View {
+        modifier(PilotCardSurface(cornerRadius: cornerRadius, tint: tint))
+    }
+}
+
+/// Ultra-transparent Liquid Glass button with hover lift and tactile spring press animation.
+struct ClearGlassButtonStyle: ButtonStyle {
+    var prominent: Bool = false
+    var tint: Color? = nil
+    var isCircular: Bool = false
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let glass: Glass = {
+            if let tint {
+                return .clear.tint(tint.opacity(prominent ? 0.22 : 0.12)).interactive()
+            }
+            if prominent {
+                return .clear.tint(Color.accentColor.opacity(0.20)).interactive()
+            }
+            return .clear.interactive()
+        }()
+
+        let pressed = configuration.isPressed
+
+        configuration.label
+            .padding(.horizontal, isCircular ? 0 : 13)
+            .padding(.vertical, isCircular ? 0 : 7)
+            .contentShape(Capsule())
+            .background {
+                if isHovering && isEnabled {
+                    Capsule()
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+                }
+            }
+            .glassEffect(glass, in: .capsule)
+            .overlay {
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: colorScheme == .dark
+                                ? [Color.white.opacity(isHovering ? 0.34 : 0.22), Color.white.opacity(0.06)]
+                                : [Color.white.opacity(isHovering ? 0.92 : 0.72), Color.black.opacity(0.08)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.7
+                    )
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(pressed ? 0.955 : (isHovering && isEnabled ? 1.015 : 1.0))
+            .opacity(isEnabled ? 1.0 : 0.45)
+            .animation(.spring(response: 0.24, dampingFraction: 0.72), value: pressed)
+            .animation(.easeOut(duration: 0.16), value: isHovering)
+            .onHover { hovering in
+                isHovering = hovering
+            }
+    }
+}
+
+/// Apple iOS 27 / macOS 27 style draggable, ultra-transparent Liquid Glass segmented slider.
+/// Supports both click-to-select and press-and-drag with liquid lens magnification, rubber-band
+/// edge resistance, spring settle, and trackpad haptic detents.
+struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
+    let options: [Option]
+    let selection: Option
+    var height: CGFloat = 34
+    var inset: CGFloat = 3
+    var isOptionDisabled: (Option) -> Bool = { _ in false }
+    let onSelect: (Option) -> Void
+    @ViewBuilder let label: (Option, Bool) -> LabelContent
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var isEnabled
+
+    @State private var isDragging = false
+    @State private var dragThumbX: CGFloat?
+    @State private var dragTargetIndex: Int?
+    @State private var isHovering = false
+
+    var body: some View {
+        let count = max(1, options.count)
+        let currentIndex = options.firstIndex(of: selection) ?? 0
+        let activeIndex = isDragging ? (dragTargetIndex ?? currentIndex) : currentIndex
+
+        GeometryReader { proxy in
+            let totalWidth = max(1, proxy.size.width)
+            let innerWidth = max(1, totalWidth - inset * 2)
+            let segmentWidth = innerWidth / CGFloat(count)
+            let restingX = inset + CGFloat(currentIndex) * segmentWidth
+            let thumbX = isDragging ? (dragThumbX ?? restingX) : restingX
+
+            ZStack(alignment: .leading) {
+                // Subtle recessed neutral track
+                Capsule()
+                    .fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.065)
+                            : Color.black.opacity(0.055)
+                    )
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06),
+                                lineWidth: 0.6
+                            )
+                    }
+
+                // Ultra-transparent refractive Liquid Glass sliding lens
+                Capsule()
+                    .fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(isDragging ? 0.11 : 0.06)
+                            : Color.white.opacity(isDragging ? 0.42 : 0.28)
+                    )
+                    .glassEffect(.clear.interactive(), in: .capsule)
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: colorScheme == .dark
+                                        ? [Color.white.opacity(isDragging ? 0.55 : 0.34), Color.white.opacity(0.08), Color.white.opacity(0.22)]
+                                        : [Color.white.opacity(0.95), Color.black.opacity(0.07), Color.white.opacity(0.65)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: isDragging ? 0.95 : 0.75
+                            )
+                    }
+                    .shadow(
+                        color: Color.black.opacity(isDragging ? (colorScheme == .dark ? 0.34 : 0.14) : (colorScheme == .dark ? 0.18 : 0.06)),
+                        radius: isDragging ? 10 : 4,
+                        x: 0,
+                        y: isDragging ? 3 : 1
+                    )
+                    .frame(width: segmentWidth, height: max(1, height - inset * 2))
+                    .scaleEffect(
+                        x: isDragging ? 1.045 : (isHovering && isEnabled ? 1.01 : 1.0),
+                        y: isDragging ? 1.13 : (isHovering && isEnabled ? 1.02 : 1.0)
+                    )
+                    .offset(x: thumbX)
+                    .animation(
+                        isDragging
+                            ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
+                            : .spring(response: 0.34, dampingFraction: 0.76),
+                        value: thumbX
+                    )
+                    .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isDragging)
+                    .animation(.easeOut(duration: 0.15), value: isHovering)
+
+                // Segment labels
+                HStack(spacing: 0) {
+                    ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                        let highlighted = index == activeIndex
+                        let disabled = !isEnabled || isOptionDisabled(option)
+                        label(option, highlighted)
+                            .frame(width: segmentWidth, height: height)
+                            .opacity(disabled && !highlighted ? 0.42 : 1.0)
+                    }
+                }
+                .padding(.horizontal, inset)
+            }
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard isEnabled else { return }
+                        let minX = inset
+                        let maxX = inset + CGFloat(count - 1) * segmentWidth
+                        let rawX = value.location.x - segmentWidth / 2
+                        let clampedX: CGFloat
+                        if rawX < minX {
+                            clampedX = minX - (minX - rawX) * 0.22
+                        } else if rawX > maxX {
+                            clampedX = maxX + (rawX - maxX) * 0.22
+                        } else {
+                            clampedX = rawX
+                        }
+
+                        let proposedIndex = min(count - 1, max(0, Int(floor((value.location.x - inset) / segmentWidth))))
+
+                        if !isDragging {
+                            isDragging = true
+                            dragTargetIndex = currentIndex
+                        }
+
+                        if abs(value.translation.width) >= 4 {
+                            dragThumbX = clampedX
+                        } else if !isOptionDisabled(options[proposedIndex]) {
+                            dragThumbX = inset + CGFloat(proposedIndex) * segmentWidth
+                        }
+
+                        if proposedIndex != dragTargetIndex {
+                            if !isOptionDisabled(options[proposedIndex]) {
+                                dragTargetIndex = proposedIndex
+                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                            }
+                        }
+                    }
+                    .onEnded { value in
+                        guard isEnabled else { return }
+                        let proposedIndex = min(count - 1, max(0, Int(floor((value.location.x - inset) / segmentWidth))))
+                        let finalIndex = dragTargetIndex ?? proposedIndex
+                        let chosen = options[finalIndex]
+
+                        isDragging = false
+                        dragThumbX = nil
+                        dragTargetIndex = nil
+
+                        if !isOptionDisabled(chosen), chosen != selection {
+                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                            onSelect(chosen)
+                        }
+                    }
+            )
+            .onHover { hovering in
+                isHovering = hovering
+            }
+        }
+        .frame(height: height)
+    }
+}

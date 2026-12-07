@@ -1,0 +1,353 @@
+import Darwin
+import FanPilotCore
+import Foundation
+import OSLog
+
+final class FanService: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "com.fanpilot.local.hardware")
+    private let hardware = Hardware()
+    private let journal = RecoveryJournal()
+    private let logger = Logger(subsystem: "com.fanpilot.local", category: "fan")
+    private var clock: DispatchSourceTimer?
+    private var ownership: FanOwnership?
+    private var policy = ControlPolicy()
+    private var owner: UUID?
+    private var ownerUID: uid_t?
+    private var lastHeartbeat: TimeInterval = 0
+    private var phase: ControlPhase = .automatic
+    private var message = ""
+    private var profile = Profile.balanced
+    private var verified = false
+    private var powerReady = false
+    private var journalReady = false
+    private var sleeping = false
+    private var verificationDeadline: TimeInterval?
+    private var missedDeadline = false
+    private var probeDeadline: TimeInterval?
+    private var probeTarget: Double?
+    private var releaseAttempts = 0
+
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    func start(powerReady: Bool) {
+        queue.sync {
+            self.powerReady = powerReady
+            guard hardware.identity.verified else {
+                phase = .blocked
+                message = "当前机型或系统版本仅支持监测"
+                return
+            }
+            do {
+                try journal.prepare()
+                ownership = try journal.load()
+                journalReady = true
+                if ownership != nil { try release() }
+            } catch {
+                phase = .recovery
+                message = "无法核对上次控制状态：\(error.localizedDescription)"
+            }
+
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + 1, repeating: .seconds(2), leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in self?.tick() }
+            clock = timer
+            timer.resume()
+        }
+    }
+
+    func powerChanged(waking: Bool) {
+        queue.sync {
+            sleeping = !waking
+            if waking {
+                hardware.reopen()
+                if ownership != nil { stop(message: "唤醒后核对系统自动状态") }
+            } else {
+                stop(message: "睡眠前已结束控制")
+            }
+        }
+    }
+
+    func shutdown() {
+        queue.sync { stop(message: "辅助进程已退出") }
+    }
+
+    func disconnect(_ client: UUID) {
+        queue.async { [self] in
+            if owner == client { stop(message: "连接断开，控制已结束") }
+        }
+    }
+
+    func handle(_ raw: String, profile rawProfile: String, client: UUID, uid: uid_t) -> HelperStatus {
+        queue.sync {
+            guard uid != 0, uid == Self.consoleUID,
+                  let command = HelperCommand(rawValue: raw) else {
+                return HelperStatus(.blocked, "当前会话未获得控制权限")
+            }
+            if let owner, owner != client {
+                return HelperStatus(.blocked, "另一个 FanPilot 会话正在控制风扇")
+            }
+            if owner == client { lastHeartbeat = now }
+            switch command {
+            case .status:
+                return status()
+            case .stop:
+                if ownership != nil || owner == client { stop() }
+                return status()
+            case .probe, .start:
+                guard let candidate = Profile(rawValue: rawProfile) else {
+                    return HelperStatus(.blocked, "未知的控制曲线")
+                }
+                return begin(command, profile: candidate, client: client, uid: uid)
+            }
+        }
+    }
+
+    static var consoleUID: uid_t? {
+        var information = stat()
+        guard stat("/dev/console", &information) == 0,
+              information.st_uid >= 500 else { return nil }
+        return information.st_uid
+    }
+
+    private func status() -> HelperStatus {
+        HelperStatus(phase, message, verified: verified, rpm: ownership?.lastTarget)
+    }
+
+    private func begin(_ command: HelperCommand, profile: Profile, client: UUID, uid: uid_t) -> HelperStatus {
+        guard journalReady, powerReady, !sleeping, phase != .recovery else {
+            return HelperStatus(phase == .recovery ? .recovery : .blocked,
+                                message.isEmpty ? "无法确认恢复或睡眠保护可用" : message)
+        }
+        if command == .start && !verified {
+            return HelperStatus(.blocked, "请先运行风扇自检")
+        }
+        if owner == client && command == .start && (phase == .armed || phase == .controlling) {
+            self.profile = profile
+            if phase == .armed {
+                message = "正在监测，达到\(profile.name)曲线条件时升速"
+            }
+            return status()
+        }
+        if ownership != nil {
+            stop()
+            guard phase == .automatic else { return status() }
+        }
+        let sample = hardware.telemetry()
+        guard let fan = sample.fan, let target = fan.target, let raw = sample.controlTemperature,
+              hardware.verifyControlHardware(fan), fan.isAutomaticMode,
+              sample.thermalState == .nominal || sample.thermalState == .fair else {
+            return HelperStatus(.blocked, "需要有效传感器和系统自动风扇模式。请检查其他风扇工具。", verified: verified)
+        }
+        if command == .probe && (raw > 65 || max(fan.actual, target) > 1600) {
+            return HelperStatus(.blocked, "请停止重负载，待温度和转速回落后再自检", verified: verified)
+        }
+        self.profile = profile
+        owner = client
+        ownerUID = uid
+        lastHeartbeat = now
+        policy = ControlPolicy()
+        if command == .start {
+            phase = .armed
+            message = "正在监测，达到\(profile.name)曲线条件时升速"
+            return status()
+        }
+        verified = false
+        do {
+            try apply(1800, fan: fan)
+            phase = .probing
+            probeTarget = 1800
+            probeDeadline = now + 10
+            message = "正在核对 1,800 RPM 自检"
+        } catch {
+            stop(message: String(describing: error), phase: .blocked)
+        }
+        return status()
+    }
+
+    private func tick() {
+        if phase == .recovery, ownership != nil, releaseAttempts < 5 {
+            releaseAttempts += 1
+            stop(message: "已恢复系统自动", retry: true)
+            return
+        }
+        guard !sleeping, owner != nil else { return }
+        guard now - lastHeartbeat <= 6, Self.consoleUID == ownerUID else {
+            stop(message: "会话已失效，已结束控制")
+            return
+        }
+        let sample = hardware.telemetry()
+        guard sample.thermalState == .nominal || sample.thermalState == .fair else {
+            stop(message: "系统热压力较高，已交还 macOS", phase: .blocked)
+            return
+        }
+        guard let fan = sample.fan, let bounds = fan.bounds, let target = fan.target,
+              hardware.verifyControlHardware(fan) else {
+            stop(message: "风扇读数不可用，已结束控制", phase: .blocked)
+            return
+        }
+        if let ownership, fan.mode != 1 || !ownership.matches(target) {
+            stop(message: "系统或其他工具已改变风扇控制状态", phase: .blocked)
+            return
+        }
+        if phase == .probing {
+            checkProbe(sample, fan: fan)
+            return
+        }
+        if let deadline = verificationDeadline, let goal = ownership?.lastTarget {
+            if abs(fan.actual - goal) <= max(180, goal * 0.10) {
+                verificationDeadline = nil
+                missedDeadline = false
+            } else if now >= deadline {
+                stop(message: "实测转速未跟随目标，已结束控制", phase: .blocked)
+                return
+            } else if sample.controlTemperature.map({ $0 < 97 }) == true {
+                missedDeadline = true
+            }
+        }
+        if ownership == nil && !fan.isAutomaticMode {
+            stop(message: "系统或其他工具正在控制风扇", phase: .blocked)
+            return
+        }
+        let action = policy.evaluate(
+            raw: sample.controlTemperature, pressure: sample.thermalState, now: now,
+            profile: profile, bounds: bounds, systemRPM: max(fan.actual, target), commanded: ownership?.lastTarget
+        )
+        switch action {
+        case .hold:
+            break
+        case .release:
+            let sensorsInvalid = sample.controlTemperature == nil
+            let client = owner
+            let uid = ownerUID
+            stop(message: sensorsInvalid ? "传感器不可用，已结束控制" : "正在监测，达到曲线条件时升速",
+                 phase: sensorsInvalid ? .blocked : .automatic)
+            if !sensorsInvalid && phase == .automatic {
+                owner = client
+                ownerUID = uid
+                phase = .armed
+            }
+        case .set(let rpm):
+            guard !missedDeadline || (sample.controlTemperature ?? 0) >= 97 else { return }
+            do {
+                try apply(rpm, fan: fan)
+                phase = .controlling
+                message = ""
+            } catch {
+                stop(message: String(describing: error), phase: .blocked)
+            }
+        }
+    }
+
+    private func checkProbe(_ sample: Telemetry, fan: FanReading) {
+        guard let goal = probeTarget, let deadline = probeDeadline,
+              let temperature = sample.controlTemperature, temperature <= 70 else {
+            stop(message: "自检已停止，请等待机器冷却", phase: .blocked)
+            return
+        }
+        if abs(fan.actual - goal) <= 170 {
+            stop(message: "风扇自检通过，已恢复系统自动")
+            verified = phase == .automatic
+            if verified {
+                logger.notice("Fan probe passed at \(fan.actual, privacy: .public) RPM and automatic mode was confirmed.")
+            }
+        } else if now >= deadline {
+            stop(message: "自检期间实际转速未跟随目标", phase: .blocked)
+        }
+    }
+
+    private func apply(_ rpm: Double, fan: FanReading) throws {
+        guard let target = fan.target, let bounds = fan.bounds else { throw ControlError.invalidState }
+        let boundedRPM = bounds.clamp(rpm)
+        let needsModeChange = ownership == nil
+        if needsModeChange {
+            guard fan.isAutomaticMode, boundedRPM > max(fan.actual, target), boundedRPM >= 1400 else {
+                throw ControlError.invalidState
+            }
+        }
+        var next = ownership ?? FanOwnership(initialTarget: target)
+        next.pendingTarget = boundedRPM
+        try journal.save(next)
+        ownership = next
+
+        if needsModeChange {
+            try hardware.setMode(1)
+            guard confirm({ $0.mode == 1 }) else { throw ControlError.modeReadback }
+        }
+        try hardware.setTarget(boundedRPM)
+        guard confirm({ $0.mode == 1 && abs(($0.target ?? 0) - boundedRPM) <= 30 }) else {
+            throw ControlError.targetReadback
+        }
+        next.pendingTarget = nil
+        next.lastTarget = boundedRPM
+        try journal.save(next)
+        ownership = next
+        let delta = abs(boundedRPM - fan.actual)
+        let timeout = max(8.0, min(16.0, 6.0 + delta / 350.0))
+        if verificationDeadline == nil || boundedRPM == bounds.maximum {
+            verificationDeadline = max(verificationDeadline ?? 0, now + timeout)
+        }
+        missedDeadline = false
+        logger.info("Verified target \(boundedRPM, privacy: .public) RPM.")
+    }
+
+    private func stop(message: String = "", phase requestedPhase: ControlPhase = .automatic, retry: Bool = false) {
+        owner = nil
+        ownerUID = nil
+        probeTarget = nil
+        probeDeadline = nil
+        verificationDeadline = nil
+        missedDeadline = false
+        policy = ControlPolicy()
+        if !retry { releaseAttempts = 0 }
+        do {
+            try release()
+            phase = requestedPhase
+            self.message = message
+        } catch {
+            self.phase = .recovery
+            self.message = "未能确认系统自动，请使用原风扇工具切回自动。\(error)"
+            verified = false
+            logger.error("Failed to confirm automatic mode: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    private func release() throws {
+        guard let ownership else { return }
+        let fan = hardware.fan()
+        switch ownership.recovery(for: fan?.mode, target: fan?.target) {
+        case .restoreAutomatic:
+            try hardware.setMode(0)
+        case .alreadyAutomatic:
+            break
+        case .conflictingTarget:
+            throw ControlError.foreignTarget
+        case .unreadable:
+            throw ControlError.modeReadback
+        }
+        guard confirm({ $0.mode == 0 || $0.mode == 3 }) else { throw ControlError.modeReadback }
+        try journal.clear()
+        self.ownership = nil
+        logger.notice("Automatic fan control confirmed.")
+    }
+
+    private func confirm(_ predicate: (FanReading) -> Bool) -> Bool {
+        for index in 0...8 {
+            if index > 0 { Thread.sleep(forTimeInterval: 0.10) }
+            if let sample = hardware.fan(), predicate(sample) { return true }
+        }
+        return false
+    }
+}
+
+private enum ControlError: Error, CustomStringConvertible {
+    case invalidState, modeReadback, targetReadback, foreignTarget
+
+    var description: String {
+        switch self {
+        case .invalidState: "风扇硬件状态不符合当前控制条件"
+        case .modeReadback: "风扇模式回读失败"
+        case .targetReadback: "目标转速回读失败"
+        case .foreignTarget: "风扇目标已由其他控制器更改"
+        }
+    }
+}

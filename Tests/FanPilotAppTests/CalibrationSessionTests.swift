@@ -1,0 +1,91 @@
+import Foundation
+import Testing
+@testable import FanPilot
+@testable import FanPilotCore
+
+@MainActor
+struct CalibrationSessionTests {
+    @Test func completesThreeRoundsAndSelectsTheLowestQualifyingSpeed() {
+        let session = CalibrationSession()
+        let idle = reading(cpu: 52, speed: 1000)
+        #expect(session.begin(idle, now: 0))
+        finish(session, starting: 0, temperature: 88, speed: 1000, work: 100)
+        #expect(session.mode == .balanced)
+
+        session.observeCooldown(idle, now: 400)
+        #expect(!session.begin(idle, now: 428))
+        #expect(session.begin(idle, now: 430))
+        finish(session, starting: 430, temperature: 80, speed: 1940, work: 100)
+        #expect(session.mode == .quieter)
+
+        session.observeCooldown(idle, now: 820)
+        #expect(session.begin(idle, now: 850))
+        finish(session, starting: 850, temperature: 83, speed: 1670, work: 98)
+        #expect(session.stage == .summary)
+        #expect(session.recommendation?.mode == .quieter)
+    }
+
+    @Test func handlesCancellationAndIncompleteSamples() {
+        let session = CalibrationSession()
+        let idle = reading(cpu: 52, speed: 1000)
+        #expect(session.begin(idle, now: 0))
+        #expect(session.sample(idle, now: 360))
+        session.throughput = 100
+        session.recordThroughput()
+        #expect(session.stage == .ready)
+        #expect(session.results.isEmpty)
+        #expect(session.error != nil)
+        #expect(session.begin(idle, now: 380))
+        session.cancel("测试中止")
+        #expect(session.stage == .cancelled)
+        #expect(!session.sample(idle, now: 740))
+        #expect(session.recommendation == nil)
+    }
+
+    @Test func retryPreservesCompletedRoundsAndAcceptsModeThree() {
+        let session = CalibrationSession()
+        let idleMode3 = reading(cpu: 52, speed: 1000, mode: 3)
+        #expect(session.begin(idleMode3, now: 0))
+        finish(session, starting: 0, temperature: 88, speed: 1000, work: 100)
+        #expect(session.results.count == 1)
+        #expect(session.mode == .balanced)
+
+        session.observeCooldown(idleMode3, now: 400)
+        #expect(session.cooldownRemaining == 30)
+        session.observeCooldown(idleMode3, now: 420)
+        #expect(session.cooldownRemaining == 10)
+        session.observeCooldown(idleMode3, now: 430)
+        #expect(session.cooldownRemaining == 0)
+
+        #expect(session.begin(idleMode3, now: 430))
+        #expect(session.isWarmupPhase)
+        _ = session.sample(reading(cpu: 80, speed: 1900, mode: 1), now: 620)
+        #expect(!session.isWarmupPhase)
+        #expect(session.validSampleCount == 1)
+
+        session.retryCurrentRound("重测测试")
+        #expect(session.stage == .ready)
+        #expect(session.results.count == 1)
+        #expect(session.mode == .balanced)
+        #expect(session.validSampleCount == 0)
+    }
+
+    private func finish(
+        _ session: CalibrationSession, starting: Double, temperature: Double, speed: Double, work: Double
+    ) {
+        let sample = reading(cpu: temperature, speed: speed)
+        for offset in stride(from: 2.0, to: 360.0, by: 2) {
+            #expect(!session.sample(sample, now: starting + offset))
+        }
+        #expect(session.sample(sample, now: starting + 360))
+        session.throughput = work
+        session.recordThroughput()
+    }
+
+    private func reading(cpu: Double, speed: Double, mode: UInt8 = 0) -> Telemetry {
+        Telemetry(date: .now, cpu: cpu, gpu: 49,
+                  fan: FanReading(actual: speed, target: speed, minimum: 1000, maximum: 4900, mode: mode),
+                  identity: HardwareIdentity(model: "Mac16,10", systemVersion: "27.2.1", verified: true),
+                  thermalState: .nominal)
+    }
+}

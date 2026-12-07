@@ -1,0 +1,180 @@
+import CSMC
+import Foundation
+
+public struct FanReading: Equatable, Sendable {
+    public var actual: Double
+    public var target: Double?
+    public var minimum: Double?
+    public var maximum: Double?
+    public var mode: UInt8?
+    public var bounds: RPMBounds? { RPMBounds(minimum: minimum, maximum: maximum) }
+    public var isAutomaticMode: Bool { mode == 0 || mode == 3 }
+}
+
+public struct RPMBounds: Equatable, Sendable {
+    public let minimum: Double
+    public let maximum: Double
+
+    public init?(minimum: Double?, maximum: Double?) {
+        guard let minimum, let maximum, minimum.isFinite, maximum.isFinite,
+              minimum >= 500, maximum <= 10_000, minimum < maximum else { return nil }
+        self.minimum = minimum
+        self.maximum = maximum
+    }
+
+    public func clamp(_ rpm: Double) -> Double { min(maximum, max(minimum, rpm)) }
+}
+
+public struct Telemetry: Equatable, Sendable {
+    public let date: Date
+    public let cpu: Double?
+    public let gpu: Double?
+    public let fan: FanReading?
+    public let identity: HardwareIdentity
+    public let thermalState: ProcessInfo.ThermalState
+
+    public var controlTemperature: Double? {
+        guard let cpu, let gpu else { return nil }
+        return max(cpu, gpu)
+    }
+}
+
+public struct HardwareIdentity: Equatable, Sendable {
+    public let model: String
+    public let systemVersion: String
+    public let build: String
+    public let verified: Bool
+
+    public init(model: String, systemVersion: String, build: String = "", verified: Bool) {
+        self.model = model
+        self.systemVersion = systemVersion
+        self.build = build
+        self.verified = verified
+    }
+
+    public var mismatchSummary: String? {
+        guard !verified else { return nil }
+        if model != "Mac16,10" {
+            return "当前机型（\(model.isEmpty ? "未知" : model)）不在主动控制适配范围内，已启用只读监测模式。"
+        }
+        let detail = build.isEmpty ? systemVersion : "\(systemVersion) (\(build))"
+        return "当前系统版本（macOS \(detail)）与已验证版本不同，已切换为只读监测模式以保护硬件。"
+    }
+
+    public static var current: Self {
+        let model = systemString("hw.model")
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        let build = systemString("kern.osversion")
+        let versionString = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+        return Self(
+            model: model, systemVersion: versionString, build: build,
+            verified: model == "Mac16,10" && versionString == "27.2.1" && build == "26B131"
+        )
+    }
+
+    private static func systemString(_ name: String) -> String {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return "" }
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctlbyname(name, &buffer, &size, nil, 0) == 0 else { return "" }
+        return String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+    }
+}
+
+public struct SMCError: Error, CustomStringConvertible {
+    public let description: String
+}
+
+public final class Hardware {
+    public let identity = HardwareIdentity.current
+    private var connection: FPSMCConnection = 0
+    private static let cpuKeys = ["Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V", "Tp0Y", "Tp0b", "Tp0e",
+                                  "Te05", "Te0S", "Te09", "Te0H"]
+    private static let gpuKeys = ["Tg0G", "Tg0H"]
+
+    public init() {}
+    deinit { FPSMCClose(connection) }
+
+    public func reopen() {
+        FPSMCClose(connection)
+        connection = 0
+    }
+
+    public func telemetry() -> Telemetry {
+        let knownSensors = identity.model == "Mac16,10"
+        return Telemetry(
+            date: Date(),
+            cpu: knownSensors ? hottest(Self.cpuKeys) : nil,
+            gpu: knownSensors ? hottest(Self.gpuKeys) : nil,
+            fan: fan(),
+            identity: identity,
+            thermalState: ProcessInfo.processInfo.thermalState
+        )
+    }
+
+    public func fan() -> FanReading? {
+        guard let count = byte("FNum"), count > 0,
+              let actual = float("F0Ac"), (0...10_000).contains(actual) else { return nil }
+        return FanReading(
+            actual: actual,
+            target: float("F0Tg").flatMap { (0...10_000).contains($0) ? $0 : nil },
+            minimum: float("F0Mn"), maximum: float("F0Mx"), mode: byte("F0Md")
+        )
+    }
+
+    public func verifyControlHardware(_ reading: FanReading) -> Bool {
+        identity.verified && byte("FNum") == 1 && reading.minimum == 1000 && reading.maximum == 4900
+            && reading.mode != nil && reading.target != nil
+    }
+
+    public func setMode(_ mode: UInt8) throws {
+        try requireWritable()
+        try check(FPSMCWriteFanMode(connection, mode), action: "风扇模式写入")
+    }
+
+    public func setTarget(_ rpm: Double) throws {
+        try requireWritable()
+        try check(FPSMCWriteFanTarget(connection, Float(rpm)), action: "风扇目标写入")
+    }
+
+    private func requireWritable() throws {
+        guard geteuid() == 0, identity.verified, open() else {
+            throw SMCError(description: "当前硬件或系统授权不支持风扇写入")
+        }
+    }
+
+    private func check(_ result: CInt, action: String) throws {
+        guard result == 0 else {
+            throw SMCError(description: "\(action)失败 (0x\(String(UInt32(bitPattern: result), radix: 16)))")
+        }
+    }
+
+    private func hottest(_ keys: [String]) -> Double? {
+        let values = keys.compactMap(float).filter { (0...125).contains($0) && $0 > 0 }
+        guard values.count == keys.count else { return nil }
+        return values.max()
+    }
+
+    private func open() -> Bool {
+        connection != 0 || FPSMCOpen(&connection) == 0
+    }
+
+    private func float(_ key: String) -> Double? {
+        var value = 0.0
+        guard open(), FPSMCReadFloat(connection, key, &value) == 0, value.isFinite else { return nil }
+        return value
+    }
+
+    private func byte(_ key: String) -> UInt8? {
+        var value: UInt8 = 0
+        guard open(), FPSMCReadByte(connection, key, &value) == 0 else { return nil }
+        return value
+    }
+}
+
+public actor TelemetryReader {
+    private let hardware = Hardware()
+    public init() {}
+    public func read() -> Telemetry { hardware.telemetry() }
+    public func reopen() { hardware.reopen() }
+}
