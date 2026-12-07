@@ -442,7 +442,6 @@ struct MonitorView: View {
                 CurvePreviewView(
                     profile: model.profile,
                     sample: displayedSample,
-                    isAdaptiveActive: adaptiveSelected,
                     controlTemperature: model.controlTemperature
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
