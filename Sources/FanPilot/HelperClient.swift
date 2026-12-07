@@ -3,10 +3,22 @@ import Foundation
 import os
 
 @MainActor
-final class HelperClient {
+protocol FanHelperClient {
+    func request(_ command: HelperCommand, profile: Profile) async -> HelperStatus?
+    func close()
+}
+
+extension FanHelperClient {
+    func request(_ command: HelperCommand) async -> HelperStatus? {
+        await request(command, profile: .balanced)
+    }
+}
+
+@MainActor
+final class HelperClient: FanHelperClient {
     private var connection: NSXPCConnection?
 
-    func request(_ command: HelperCommand, profile: Profile = .balanced) async -> HelperStatus? {
+    func request(_ command: HelperCommand, profile: Profile) async -> HelperStatus? {
         guard let connection = makeConnection() else { return nil }
         let status: HelperStatus? = await withCheckedContinuation { continuation in
             let completion = ReplyCompletion(continuation)

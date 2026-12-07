@@ -29,7 +29,7 @@ struct CalibrationSessionTests {
         let session = CalibrationSession()
         let idle = reading(cpu: 52, speed: 1000)
         #expect(session.begin(idle, now: 0))
-        #expect(session.sample(idle, now: 360))
+        #expect(session.sample(idle, now: 360, controlPhase: .automatic))
         session.throughput = 100
         session.recordThroughput()
         #expect(session.stage == .ready)
@@ -38,7 +38,7 @@ struct CalibrationSessionTests {
         #expect(session.begin(idle, now: 380))
         session.cancel("测试中止")
         #expect(session.stage == .cancelled)
-        #expect(!session.sample(idle, now: 740))
+        #expect(!session.sample(idle, now: 740, controlPhase: .automatic))
         #expect(session.recommendation == nil)
     }
 
@@ -59,7 +59,7 @@ struct CalibrationSessionTests {
 
         #expect(session.begin(idleMode3, now: 430))
         #expect(session.isWarmupPhase)
-        _ = session.sample(reading(cpu: 80, speed: 1900, mode: 1), now: 620)
+        _ = session.sample(reading(cpu: 80, speed: 1900, mode: 1), now: 620, controlPhase: .controlling)
         #expect(!session.isWarmupPhase)
         #expect(session.validSampleCount == 1)
 
@@ -70,19 +70,34 @@ struct CalibrationSessionTests {
         #expect(session.validSampleCount == 0)
     }
 
+    @Test(arguments: [UInt8?.none, 1, 2])
+    func unknownOrManualFanModeInvalidatesBaseline(mode: UInt8?) {
+        let session = CalibrationSession()
+        #expect(session.begin(reading(cpu: 52, speed: 1000), now: 0))
+        #expect(!session.sample(reading(cpu: 62, speed: 1000, mode: mode), now: 360,
+                                controlPhase: .automatic))
+        #expect(session.stage == .ready)
+        #expect(session.validSampleCount == 0)
+        #expect(session.error != nil)
+        session.throughput = 100
+        session.recordThroughput()
+        #expect(session.results.isEmpty)
+    }
+
     private func finish(
         _ session: CalibrationSession, starting: Double, temperature: Double, speed: Double, work: Double
     ) {
         let sample = reading(cpu: temperature, speed: speed)
+        let phase: ControlPhase = session.mode == .system ? .automatic : .armed
         for offset in stride(from: 2.0, to: 360.0, by: 2) {
-            #expect(!session.sample(sample, now: starting + offset))
+            #expect(!session.sample(sample, now: starting + offset, controlPhase: phase))
         }
-        #expect(session.sample(sample, now: starting + 360))
+        #expect(session.sample(sample, now: starting + 360, controlPhase: phase))
         session.throughput = work
         session.recordThroughput()
     }
 
-    private func reading(cpu: Double, speed: Double, mode: UInt8 = 0) -> Telemetry {
+    private func reading(cpu: Double, speed: Double, mode: UInt8? = 0) -> Telemetry {
         Telemetry(date: .now, cpu: cpu, gpu: 49,
                   fan: FanReading(actual: speed, target: speed, minimum: 1000, maximum: 4900, mode: mode),
                   identity: HardwareIdentity(model: "Mac16,10", systemVersion: "27.2.1", verified: true),

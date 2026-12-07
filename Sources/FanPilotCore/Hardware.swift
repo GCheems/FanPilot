@@ -8,7 +8,9 @@ public struct FanReading: Equatable, Sendable {
     public var maximum: Double?
     public var mode: UInt8?
     public var bounds: RPMBounds? { RPMBounds(minimum: minimum, maximum: maximum) }
-    public var isAutomaticMode: Bool { mode == 0 || mode == 3 }
+    public var isAutomaticMode: Bool { Self.isAutomaticMode(mode) }
+
+    public static func isAutomaticMode(_ mode: UInt8?) -> Bool { mode == 0 || mode == 3 }
 }
 
 public struct RPMBounds: Equatable, Sendable {
@@ -117,9 +119,14 @@ public final class Hardware {
               let actual = float("F0Ac"), (0...10_000).contains(actual) else { return nil }
         return FanReading(
             actual: actual,
-            target: float("F0Tg").flatMap { (0...10_000).contains($0) ? $0 : nil },
-            minimum: float("F0Mn"), maximum: float("F0Mx"), mode: byte("F0Md")
+            target: fanTarget(), minimum: float("F0Mn"), maximum: float("F0Mx"), mode: fanMode()
         )
+    }
+
+    public func fanMode() -> UInt8? { byte("F0Md") }
+
+    public func fanTarget() -> Double? {
+        float("F0Tg").flatMap { (0...10_000).contains($0) ? $0 : nil }
     }
 
     public func verifyControlHardware(_ reading: FanReading) -> Bool {
@@ -174,7 +181,14 @@ public final class Hardware {
 
 public actor TelemetryReader {
     private let hardware = Hardware()
+    private lazy var cpuUsage = CPUUsageReader()
+
     public init() {}
     public func read() -> Telemetry { hardware.telemetry() }
+    public func readForMonitor(usageEpoch: UInt64?) -> (reading: Telemetry, cpuPercent: Int?) {
+        let reading = hardware.telemetry()
+        return (reading, usageEpoch.flatMap { cpuUsage.read(epoch: $0) })
+    }
+    public func readFanMode() -> UInt8? { hardware.fanMode() }
     public func reopen() { hardware.reopen() }
 }

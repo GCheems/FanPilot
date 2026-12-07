@@ -11,6 +11,8 @@ public enum HelperCommand: String, Sendable {
 
 public enum ControlPhase: String, Codable, Sendable {
     case automatic, probing, armed, controlling, blocked, recovery
+
+    public var isAdaptiveControl: Bool { self == .armed || self == .controlling }
 }
 
 public struct HelperStatus: Codable, Equatable, Sendable {
@@ -18,12 +20,18 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     public let message: String
     public let verified: Bool
     public let requestedRPM: Double?
+    // Older helpers omit this field. Authorization removal requires a positive readback.
+    public let automaticConfirmed: Bool?
 
-    public init(_ phase: ControlPhase, _ message: String = "", verified: Bool = false, rpm: Double? = nil) {
+    public init(
+        _ phase: ControlPhase, _ message: String = "", verified: Bool = false,
+        rpm: Double? = nil, automaticConfirmed: Bool? = nil
+    ) {
         self.phase = phase
         self.message = message
         self.verified = verified
         requestedRPM = rpm
+        self.automaticConfirmed = automaticConfirmed
     }
 
     public func encoded() -> String {

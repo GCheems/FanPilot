@@ -8,10 +8,15 @@ struct MonitorView: View {
     }
 
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let model: PilotModel
     var isPopover: Bool = false
 
     @State private var showCurvePreview = false
+    @State private var monitorID = UUID()
+    @State private var monitorVisible = false
+
+    private var displayedSample: Telemetry? { monitorVisible ? model.sample : nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -19,9 +24,10 @@ struct MonitorView: View {
             telemetryCards
             controlDeck
             HistoryView(
-                samples: model.history,
+                model: model,
                 curveStartTemperature: model.profile.startTemperature,
-                expandable: !isPopover
+                expandable: !isPopover,
+                isVisible: monitorVisible
             )
             .padding(16)
             .pilotCard(cornerRadius: 22)
@@ -39,7 +45,17 @@ struct MonitorView: View {
             maxHeight: isPopover ? nil : .infinity,
             alignment: .top
         )
+        .background {
+            WindowVisibilityReader { visible in
+                monitorVisible = visible
+                model.setMonitorVisible(visible, id: monitorID)
+            }
+        }
         .onAppear { model.refreshApproval() }
+        .onDisappear {
+            monitorVisible = false
+            model.setMonitorVisible(false, id: monitorID)
+        }
     }
 
     private var header: some View {
@@ -49,10 +65,11 @@ struct MonitorView: View {
                     Circle()
                         .fill(Color.primary.opacity(0.07))
                         .frame(width: 28, height: 28)
-                    Image(systemName: model.status.phase == .controlling ? "fan.fill" : "fan")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(model.isAdaptiveActive ? Color.primary : Color.secondary)
-                        .symbolEffect(.rotate, options: .repeating.speed(0.5), isActive: model.status.phase == .controlling)
+                    FanRotorIcon(tier: monitorVisible && !reduceMotion ? model.fanSpeedTier : nil,
+                                 emphasized: model.isAdaptiveActive)
+                        .frame(width: 20, height: 20)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
                 }
 
                 VStack(alignment: .leading, spacing: 1) {
@@ -69,9 +86,8 @@ struct MonitorView: View {
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     StatusCapsule(
-                        text: model.modeText,
-                        tint: statusTint,
-                        pulsing: model.status.phase == .probing || model.status.phase == .controlling
+                        text: monitorVisible ? model.modeText : "风扇状态不可用",
+                        tint: statusTint
                     )
 
                     if isPopover {
@@ -100,7 +116,7 @@ struct MonitorView: View {
         if model.isAdaptiveActive {
             return "\(model.profile.name)曲线 · \(Int(model.profile.startTemperature))° 起转"
         }
-        if let identity = model.sample?.identity, !identity.model.isEmpty {
+        if let identity = displayedSample?.identity, !identity.model.isEmpty {
             return identity.verified ? "\(identity.model) · 温控就绪" : "\(identity.model) · 只读监测"
         }
         return "实时硬件遥测"
@@ -114,29 +130,31 @@ struct MonitorView: View {
     }
 
     private var temperatureCard: some View {
-        let cpu = model.sample?.cpu
-        let gpu = model.sample?.gpu
-        let peak = model.sample?.controlTemperature
-        let tempRatio = peak.map { clampRatio(($0 - 35) / 65) } ?? 0
-        let badge = thermalBadge(for: peak)
+        let cpu = displayedSample?.cpu
+        let gpu = displayedSample?.gpu
+        let tempRatio = cpu.map { clampRatio(($0 - 35) / 65) } ?? 0
+        let band = cpu.map(TemperatureBand.init(celsius:))
+        let usage = monitorVisible ? model.cpuUsagePercent.map { (Double($0) / 100).formatted(.percent) } : nil
+        let numberColor = band.map(PilotTheme.cpuTemperatureColor) ?? .primary
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 Image(systemName: "thermometer.medium")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(badge?.color ?? Color.secondary)
-                Text("CPU 热点")
+                    .foregroundStyle(band == .normal || band == nil ? Color.secondary : numberColor)
+                Text("CPU 温度")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
-                Spacer()
-                if let badge {
-                    Text(badge.label)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(badge.color.opacity(0.14), in: Capsule())
-                        .foregroundStyle(badge.color)
-                }
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                Text("使用率 \(usage ?? "—")")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.065), in: Capsule())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             if let cpu {
@@ -144,12 +162,16 @@ struct MonitorView: View {
                     Text(degrees(cpu))
                         .font(.system(size: 31, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(PilotTheme.temperatureColor(cpu))
-                        .contentTransition(.numericText(value: cpu))
-                        .animation(.snappy(duration: 0.35), value: cpu)
+                        .foregroundStyle(numberColor)
                     Text("°C")
                         .font(.system(size: 14, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
+                    if let band, band.showsLabel {
+                        Text(band.label)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(numberColor)
+                            .padding(.leading, 3)
+                    }
                 }
             } else {
                 Text("不可用")
@@ -161,7 +183,7 @@ struct MonitorView: View {
             NeutralLevelBar(
                 ratio: tempRatio,
                 markerRatio: nil,
-                fillColor: badge?.color ?? Color.primary.opacity(0.62)
+                fillColor: band == .normal || band == nil ? Color.primary.opacity(0.62) : numberColor
             )
 
             HStack(alignment: .firstTextBaseline) {
@@ -174,8 +196,6 @@ struct MonitorView: View {
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(PilotTheme.temperatureColor(gpu))
-                        .contentTransition(.numericText(value: gpu))
-                        .animation(.snappy(duration: 0.35), value: gpu)
                 } else {
                     Text("不可用")
                         .font(.system(size: 12))
@@ -187,13 +207,14 @@ struct MonitorView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .pilotCard(cornerRadius: 22)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(temperatureAccessibilityLabel(cpu: cpu, gpu: gpu))
+        .accessibilityLabel(temperatureAccessibilityLabel(cpu: cpu, gpu: gpu, band: band, usage: usage))
     }
 
     private var fanCard: some View {
-        let actual = model.sample?.fan?.actual
-        let target = model.status.phase == .probing ? 1800.0 : model.sample?.fan?.target
-        let bounds = model.sample?.fan?.bounds ?? RPMBounds(minimum: 1000, maximum: 4900)!
+        let fan = displayedSample?.fan
+        let actual = fan?.actual
+        let target = model.status.phase == .probing ? 1800.0 : fan?.target
+        let bounds = fan?.bounds ?? FanSpeedTier.displayBounds
         let loadRatio = actual.map { clampRatio(($0 - bounds.minimum) / (bounds.maximum - bounds.minimum)) } ?? 0
         let targetRatio = target.map { clampRatio(($0 - bounds.minimum) / (bounds.maximum - bounds.minimum)) }
 
@@ -222,8 +243,6 @@ struct MonitorView: View {
                     Text(rpm(actual))
                         .font(.system(size: 31, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .contentTransition(.numericText(value: actual))
-                        .animation(.snappy(duration: 0.35), value: actual)
                     Text("RPM")
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
@@ -251,8 +270,6 @@ struct MonitorView: View {
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .monospacedDigit()
                         .foregroundStyle(model.status.phase == .probing ? PilotTheme.warningAmber : .primary)
-                        .contentTransition(.numericText(value: target))
-                        .animation(.snappy(duration: 0.35), value: target)
                 } else {
                     Text("不可用")
                         .font(.system(size: 12))
@@ -269,12 +286,17 @@ struct MonitorView: View {
 
     private var controlDeck: some View {
         let adaptiveSelected = model.isAdaptiveActive
-        let currentSelection: ControlSelection = adaptiveSelected ? .adaptive : .automatic
-        let controlsLocked = model.busy || model.calibration.stage == .running
+        let currentSelection: ControlSelection? = if model.destructiveState {
+            nil
+        } else {
+            adaptiveSelected ? .adaptive : .automatic
+        }
+        let controlsLocked = !monitorVisible || model.busy || model.calibration.stage == .running || model.destructiveState
 
         return VStack(alignment: .leading, spacing: 12) {
             // Draggable Ultra-Clear Liquid Glass Mode Slider
             LiquidGlassSlider(
+                title: "风扇控制模式",
                 options: [ControlSelection.automatic, ControlSelection.adaptive],
                 selection: currentSelection,
                 height: 40,
@@ -282,9 +304,9 @@ struct MonitorView: View {
                 isOptionDisabled: { option in
                     switch option {
                     case .automatic:
-                        return controlsLocked && (adaptiveSelected || model.destructiveState)
+                        return controlsLocked
                     case .adaptive:
-                        return !adaptiveSelected && (!model.canRequestControl || model.calibration.stage == .running)
+                        return controlsLocked || (!adaptiveSelected && !model.canRequestControl)
                     }
                 },
                 onSelect: { next in
@@ -309,7 +331,6 @@ struct MonitorView: View {
                         .foregroundStyle(highlighted ? .primary : .secondary)
                 }
             }
-            .accessibilityLabel("风扇控制模式")
 
             if model.status.phase == .probing {
                 probeProgressStrip
@@ -318,6 +339,7 @@ struct MonitorView: View {
             // Draggable Curve Profile Slider + Ultra-Clear Curve Preview Toggle
             HStack(spacing: 8) {
                 LiquidGlassSlider(
+                    title: "温控曲线档位",
                     options: Profile.ordered,
                     selection: model.profile,
                     height: 32,
@@ -337,8 +359,7 @@ struct MonitorView: View {
                         }
                     }
                 }
-                .disabled(model.calibration.stage == .running || model.busy)
-                .accessibilityLabel("温控曲线档位")
+                .disabled(controlsLocked)
 
                 Button {
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
@@ -363,7 +384,7 @@ struct MonitorView: View {
             if showCurvePreview {
                 CurvePreviewView(
                     profile: model.profile,
-                    sample: model.sample,
+                    sample: displayedSample,
                     isAdaptiveActive: adaptiveSelected
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
@@ -374,7 +395,7 @@ struct MonitorView: View {
     }
 
     private var probeProgressStrip: some View {
-        let actual = model.sample?.fan?.actual ?? 1000
+        let actual = displayedSample?.fan?.actual ?? 1000
         let progress = clampRatio((actual - 1000) / 800)
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -418,26 +439,32 @@ struct MonitorView: View {
         }
 
         if !model.activeMessage.isEmpty && model.status.phase != .probing {
-            HStack(alignment: .center, spacing: 9) {
-                Image(systemName: model.destructiveState ? "exclamationmark.triangle.fill" : "info.circle")
-                    .font(.system(size: 13))
-                    .foregroundStyle(model.destructiveState ? PilotTheme.alertRed : Color.secondary)
-                Text(model.activeMessage)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(model.destructiveState ? PilotTheme.alertRed : .secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 4)
-                if !model.destructiveState && !model.message.isEmpty {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) { model.dismissMessage() }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 20, height: 20)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 9) {
+                    Image(systemName: model.destructiveState ? "exclamationmark.triangle.fill" : "info.circle")
+                        .font(.system(size: 13))
+                        .foregroundStyle(model.destructiveState ? PilotTheme.alertRed : Color.secondary)
+                        .accessibilityHidden(true)
+                    Text(model.activeMessage)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(model.destructiveState ? Color.primary : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    if !model.destructiveState && !model.message.isEmpty {
+                        Button {
+                            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { model.dismissMessage() }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 20, height: 20)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭提示")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭提示")
+                }
+                if model.destructiveState {
+                    AutomaticRecoveryButton(model: model)
                 }
             }
             .padding(.horizontal, 13)
@@ -445,7 +472,7 @@ struct MonitorView: View {
             .pilotCard(cornerRadius: 16, tint: model.destructiveState ? PilotTheme.alertRed : nil)
         }
 
-        if !model.hardwareVerified, let summary = model.sample?.identity.mismatchSummary {
+        if let summary = displayedSample?.identity.mismatchSummary {
             HStack(alignment: .top, spacing: 8) {
                 Image(systemName: "eye")
                     .font(.system(size: 11.5))
@@ -484,7 +511,7 @@ struct MonitorView: View {
                     .font(.system(size: 12.5, weight: .medium))
                 }
                 .buttonStyle(ClearGlassButtonStyle())
-                .disabled(!model.hardwareVerified)
+                .disabled(displayedSample?.identity.verified != true)
 
                 Spacer()
 
@@ -533,14 +560,7 @@ struct MonitorView: View {
     }
 
     private var statusTint: Color {
-        PilotTheme.statusTint(phase: model.status.phase, fanMode: model.sample?.fan?.mode)
-    }
-
-    private func thermalBadge(for peak: Double?) -> (label: String, color: Color)? {
-        guard let peak else { return nil }
-        if peak >= 88 { return ("高温", PilotTheme.alertRed) }
-        if peak >= 80 { return ("温热", PilotTheme.warningAmber) }
-        return nil
+        PilotTheme.statusTint(phase: model.status.phase, fanMode: displayedSample?.fan?.mode)
     }
 
     private func clampRatio(_ value: Double) -> Double {
@@ -555,10 +575,12 @@ struct MonitorView: View {
         Int(value.rounded()).formatted()
     }
 
-    private func temperatureAccessibilityLabel(cpu: Double?, gpu: Double?) -> String {
-        let cpuText = cpu.map { "CPU 热点 \(degrees($0)) 摄氏度" } ?? "CPU 热点不可用"
+    private func temperatureAccessibilityLabel(cpu: Double?, gpu: Double?, band: TemperatureBand?, usage: String?) -> String {
+        let cpuText = cpu.map { "CPU 温度 \(degrees($0)) 摄氏度" } ?? "CPU 温度不可用"
         let gpuText = gpu.map { "GPU 热点 \(degrees($0)) 摄氏度" } ?? "GPU 热点不可用"
-        return "\(cpuText)，\(gpuText)"
+        let thermalText = band.map { "，\($0.label)" } ?? ""
+        let usageText = usage.map { "CPU 使用率 \($0)" } ?? "CPU 使用率不可用"
+        return "\(cpuText)\(thermalText)，\(usageText)，\(gpuText)"
     }
 
     private func fanAccessibilityLabel(actual: Double?, target: Double?) -> String {
@@ -571,24 +593,12 @@ struct MonitorView: View {
 private struct StatusCapsule: View {
     let text: String
     let tint: Color
-    let pulsing: Bool
-
-    @State private var pulse = false
 
     var body: some View {
         HStack(spacing: 6) {
-            ZStack {
-                if pulsing {
-                    Circle()
-                        .fill(tint.opacity(0.42))
-                        .frame(width: 12, height: 12)
-                        .scaleEffect(pulse ? 1.35 : 0.7)
-                        .opacity(pulse ? 0 : 0.9)
-                }
-                Circle()
-                    .fill(tint)
-                    .frame(width: 6.5, height: 6.5)
-            }
+            Circle()
+                .fill(tint)
+                .frame(width: 6.5, height: 6.5)
             Text(text)
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundStyle(.primary.opacity(0.85))
@@ -600,18 +610,6 @@ private struct StatusCapsule: View {
             Capsule()
                 .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.65)
                 .allowsHitTesting(false)
-        }
-        .onAppear { updatePulse() }
-        .onChange(of: pulsing) { updatePulse() }
-    }
-
-    private func updatePulse() {
-        if pulsing {
-            withAnimation(.easeOut(duration: 1.4).repeatForever(autoreverses: false)) {
-                pulse = true
-            }
-        } else {
-            pulse = false
         }
     }
 }
@@ -632,14 +630,12 @@ private struct NeutralLevelBar: View {
                 Capsule()
                     .fill(fillColor)
                     .frame(width: max(6, width * min(1, max(0, ratio))), height: 5)
-                    .animation(.snappy(duration: 0.4), value: ratio)
 
                 if let markerRatio {
                     Capsule()
                         .fill(Color.primary.opacity(0.68))
                         .frame(width: 2.5, height: 10)
                         .offset(x: min(width - 2.5, max(0, width * min(1, max(0, markerRatio)) - 1.25)))
-                        .animation(.snappy(duration: 0.3), value: markerRatio)
                 }
             }
             .frame(maxHeight: .infinity)

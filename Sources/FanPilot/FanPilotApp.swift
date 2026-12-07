@@ -35,7 +35,7 @@ struct FanPilotApp: App {
         MenuBarExtra {
             MonitorView(model: delegate.model, isPopover: true)
         } label: {
-            menuBarLabel
+            MenuBarStatusLabel(model: delegate.model)
         }
         .menuBarExtraStyle(.window)
 
@@ -50,44 +50,6 @@ struct FanPilotApp: App {
         .windowResizability(.contentMinSize)
     }
 
-    @ViewBuilder
-    private var menuBarLabel: some View {
-        let model = delegate.model
-        let temperature = model.sample?.cpu
-        let rpm = model.sample?.fan?.actual
-        let iconName: String = switch model.status.phase {
-        case .recovery: "exclamationmark.triangle.fill"
-        case .controlling: "fan.fill"
-        default: "fan"
-        }
-
-        let titleText: String? = switch model.menuBarDisplay {
-        case .iconOnly:
-            nil
-        case .temperature:
-            temperature.map { "\(Int($0.rounded()))°" } ?? "—°"
-        case .temperatureAndRPM:
-            "\(temperature.map { "\(Int($0.rounded()))°" } ?? "—°") \(rpm.map { "\(Int($0.rounded()))" } ?? "—")"
-        }
-
-        let accessibilitySummary: String = {
-            let tempPart = temperature.map { "CPU \(Int($0.rounded())) 摄氏度" } ?? "CPU 温度不可用"
-            let rpmPart = rpm.map { "，风扇 \(Int($0.rounded())) 转每分" } ?? ""
-            return "FanPilot，\(model.modeText)，\(tempPart)\(rpmPart)"
-        }()
-
-        if let titleText {
-            Label {
-                Text(titleText).monospacedDigit()
-            } icon: {
-                Image(systemName: iconName)
-            }
-            .accessibilityLabel(accessibilitySummary)
-        } else {
-            Image(systemName: iconName)
-                .accessibilityLabel(accessibilitySummary)
-        }
-    }
 }
 
 @MainActor

@@ -2,7 +2,14 @@ import Darwin
 import FanPilotCore
 import Foundation
 
-struct RecoveryJournal {
+protocol FanRecoveryJournal {
+    func prepare() throws
+    func load() throws -> FanOwnership?
+    func save(_ ownership: FanOwnership) throws
+    func clear() throws
+}
+
+struct RecoveryJournal: FanRecoveryJournal {
     let directory = URL(fileURLWithPath: "/private/var/db/com.fanpilot.local", isDirectory: true)
     var recordURL: URL { directory.appending(path: "fan-ownership.json") }
 

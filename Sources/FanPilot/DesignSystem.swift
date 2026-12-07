@@ -13,6 +13,24 @@ enum PilotTheme {
         return .primary
     }
 
+    static func cpuTemperatureColor(_ band: TemperatureBand) -> Color {
+        switch band {
+        case .normal: .primary
+        case .warm: adaptiveColor(light: 0x84520B, dark: 0xFFC575)
+        case .elevated: adaptiveColor(light: 0xA33F0F, dark: 0xFF9B60)
+        case .high: adaptiveColor(light: 0xB42323, dark: 0xFF7875)
+        }
+    }
+
+    private static func adaptiveColor(light: UInt32, dark: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            let rgb = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
+            return NSColor(srgbRed: Double((rgb >> 16) & 0xff) / 255,
+                           green: Double((rgb >> 8) & 0xff) / 255,
+                           blue: Double(rgb & 0xff) / 255, alpha: 1)
+        })
+    }
+
     static func statusTint(phase: ControlPhase, fanMode: UInt8?) -> Color {
         switch phase {
         case .probing: warningAmber
@@ -128,8 +146,9 @@ struct ClearGlassButtonStyle: ButtonStyle {
 /// Supports both click-to-select and press-and-drag with liquid lens magnification, rubber-band
 /// edge resistance, spring settle, and trackpad haptic detents.
 struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
+    let title: LocalizedStringKey
     let options: [Option]
-    let selection: Option
+    let selection: Option?
     var height: CGFloat = 34
     var inset: CGFloat = 3
     var isOptionDisabled: (Option) -> Bool = { _ in false }
@@ -138,23 +157,24 @@ struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var isDragging = false
-    @State private var dragThumbX: CGFloat?
-    @State private var dragTargetIndex: Int?
+    @GestureState private var dragLocation: CGFloat?
     @State private var isHovering = false
+    @FocusState private var focusedOption: Option?
 
     var body: some View {
         let count = max(1, options.count)
-        let currentIndex = options.firstIndex(of: selection) ?? 0
-        let activeIndex = isDragging ? (dragTargetIndex ?? currentIndex) : currentIndex
+        let currentIndex = selection.flatMap { options.firstIndex(of: $0) }
 
         GeometryReader { proxy in
-            let totalWidth = max(1, proxy.size.width)
-            let innerWidth = max(1, totalWidth - inset * 2)
+            let innerWidth = max(1, proxy.size.width - inset * 2)
             let segmentWidth = innerWidth / CGFloat(count)
-            let restingX = inset + CGFloat(currentIndex) * segmentWidth
-            let thumbX = isDragging ? (dragThumbX ?? restingX) : restingX
+            let restingX = inset + CGFloat(currentIndex ?? 0) * segmentWidth
+            let isDragging = isEnabled && dragLocation != nil
+            let proposedIndex = dragLocation.flatMap { index(at: $0, segmentWidth: segmentWidth) }
+            let activeIndex = isDragging ? (proposedIndex ?? currentIndex) : currentIndex
+            let thumbX = isDragging ? thumbPosition(at: dragLocation ?? restingX, segmentWidth: segmentWidth) : restingX
 
             ZStack(alignment: .leading) {
                 // Subtle recessed neutral track
@@ -206,83 +226,89 @@ struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
                     )
                     .offset(x: thumbX)
                     .animation(
-                        isDragging
-                            ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
-                            : .spring(response: 0.34, dampingFraction: 0.76),
+                        reduceMotion ? nil : (isDragging ? .interactiveSpring(response: 0.14, dampingFraction: 0.86)
+                            : .spring(response: 0.34, dampingFraction: 0.76)),
                         value: thumbX
                     )
-                    .animation(.spring(response: 0.26, dampingFraction: 0.72), value: isDragging)
-                    .animation(.easeOut(duration: 0.15), value: isHovering)
+                    .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.72), value: isDragging)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isHovering)
+                    .opacity(activeIndex == nil ? 0 : 1)
+                    .allowsHitTesting(false)
 
-                // Segment labels
                 HStack(spacing: 0) {
-                    ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                    ForEach(options.enumerated(), id: \.element) { index, option in
                         let highlighted = index == activeIndex
-                        let disabled = !isEnabled || isOptionDisabled(option)
-                        label(option, highlighted)
-                            .frame(width: segmentWidth, height: height)
-                            .opacity(disabled && !highlighted ? 0.42 : 1.0)
+                        Button {
+                            select(option)
+                        } label: {
+                            label(option, highlighted)
+                                .frame(width: segmentWidth, height: height)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .focusable(isEnabled && !isOptionDisabled(option))
+                        .disabled(isOptionDisabled(option))
+                        .focused($focusedOption, equals: option)
+                        .overlay {
+                            if focusedOption == option {
+                                Capsule()
+                                    .strokeBorder(Color.accentColor, lineWidth: 2)
+                                    .padding(1)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .opacity((!isEnabled || isOptionDisabled(option)) && !highlighted ? 0.42 : 1.0)
+                        .accessibilityAddTraits(option == selection ? [.isSelected] : [])
+                        .onKeyPress(keys: [.space, .return]) { _ in
+                            select(option)
+                            return .handled
+                        }
                     }
                 }
                 .padding(.horizontal, inset)
             }
             .contentShape(Capsule())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        guard isEnabled else { return }
-                        let minX = inset
-                        let maxX = inset + CGFloat(count - 1) * segmentWidth
-                        let rawX = value.location.x - segmentWidth / 2
-                        let clampedX: CGFloat
-                        if rawX < minX {
-                            clampedX = minX - (minX - rawX) * 0.22
-                        } else if rawX > maxX {
-                            clampedX = maxX + (rawX - maxX) * 0.22
-                        } else {
-                            clampedX = rawX
-                        }
-
-                        let proposedIndex = min(count - 1, max(0, Int(floor((value.location.x - inset) / segmentWidth))))
-
-                        if !isDragging {
-                            isDragging = true
-                            dragTargetIndex = currentIndex
-                        }
-
-                        if abs(value.translation.width) >= 4 {
-                            dragThumbX = clampedX
-                        } else if !isOptionDisabled(options[proposedIndex]) {
-                            dragThumbX = inset + CGFloat(proposedIndex) * segmentWidth
-                        }
-
-                        if proposedIndex != dragTargetIndex {
-                            if !isOptionDisabled(options[proposedIndex]) {
-                                dragTargetIndex = proposedIndex
-                                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-                            }
-                        }
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 5)
+                    .updating($dragLocation) { value, location, _ in
+                        location = value.location.x
                     }
                     .onEnded { value in
-                        guard isEnabled else { return }
-                        let proposedIndex = min(count - 1, max(0, Int(floor((value.location.x - inset) / segmentWidth))))
-                        let finalIndex = dragTargetIndex ?? proposedIndex
-                        let chosen = options[finalIndex]
-
-                        isDragging = false
-                        dragThumbX = nil
-                        dragTargetIndex = nil
-
-                        if !isOptionDisabled(chosen), chosen != selection {
-                            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                            onSelect(chosen)
-                        }
-                    }
+                        guard let index = index(at: value.location.x, segmentWidth: segmentWidth) else { return }
+                        select(options[index])
+                    },
+                including: isEnabled ? .all : .subviews
             )
+            .onChange(of: proposedIndex) { _, next in
+                if isDragging && next != nil {
+                    NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                }
+            }
             .onHover { hovering in
                 isHovering = hovering
             }
         }
         .frame(height: height)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(title))
+    }
+
+    private func index(at location: CGFloat, segmentWidth: CGFloat) -> Int? {
+        guard !options.isEmpty else { return nil }
+        let index = min(options.count - 1, max(0, Int(floor((location - inset) / segmentWidth))))
+        return isOptionDisabled(options[index]) ? nil : index
+    }
+
+    private func thumbPosition(at location: CGFloat, segmentWidth: CGFloat) -> CGFloat {
+        let end = inset + CGFloat(max(0, options.count - 1)) * segmentWidth
+        let raw = location - segmentWidth / 2
+        let clamped = min(end, max(inset, raw))
+        return clamped + (raw - clamped) * 0.22
+    }
+
+    private func select(_ option: Option) {
+        guard isEnabled, !isOptionDisabled(option), option != selection else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        onSelect(option)
     }
 }

@@ -14,6 +14,7 @@ let package = Package(
         .executableTarget(name: "FanPilot", dependencies: ["FanPilotCore"]),
         .executableTarget(name: "FanPilotHelper", dependencies: ["FanPilotCore", "CSMC"]),
         .testTarget(name: "FanPilotCoreTests", dependencies: ["FanPilotCore", "CSMC"]),
-        .testTarget(name: "FanPilotAppTests", dependencies: ["FanPilot", "FanPilotCore"])
+        .testTarget(name: "FanPilotAppTests", dependencies: ["FanPilot", "FanPilotCore"]),
+        .testTarget(name: "FanPilotHelperTests", dependencies: ["FanPilotHelper", "FanPilotCore"])
     ]
 )

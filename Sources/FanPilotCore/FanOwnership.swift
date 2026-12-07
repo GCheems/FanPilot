@@ -23,7 +23,12 @@ public struct FanOwnership: Codable, Sendable {
     public func recovery(for mode: UInt8?, target: Double?) -> Recovery {
         switch mode {
         case 0, 3: .alreadyAutomatic
-        case 1: matches(target) ? .restoreAutomatic : .conflictingTarget
+        case 1:
+            if let target, target.isFinite {
+                matches(target) ? .restoreAutomatic : .conflictingTarget
+            } else {
+                .unreadable
+            }
         default: .unreadable
         }
     }

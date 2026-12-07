@@ -23,7 +23,9 @@ struct CalibrationView: View {
             .padding(.bottom, 24)
         }
         .frame(minWidth: 580, minHeight: 500)
+        .background { WindowVisibilityReader(onChange: model.setCalibrationVisible) }
         .onDisappear {
+            model.setCalibrationVisible(false)
             if session.stage == .running {
                 Task {
                     await model.retryCalibrationRound("校准窗口已关闭，本轮采样已停止，已完成轮次已保留。")
@@ -119,9 +121,9 @@ struct CalibrationView: View {
 
         return HStack(spacing: 16) {
             telemetryChip(
-                label: "CPU 热点",
+                label: "CPU 温度",
                 value: cpu.map { "\($0.formatted(.number.precision(.fractionLength(1)))) °C" } ?? "不可用",
-                color: cpu.map(PilotTheme.temperatureColor) ?? .secondary
+                color: cpu.map { PilotTheme.cpuTemperatureColor(TemperatureBand(celsius: $0)) } ?? .secondary
             )
             Divider().frame(height: 22).opacity(0.45)
             telemetryChip(
@@ -448,12 +450,12 @@ struct CalibrationView: View {
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 180)
                     .focused($throughputFocused)
-                    .onSubmit { session.recordThroughput() }
+                    .onSubmit { model.recordCalibrationThroughput() }
 
                 TextField("单位（可选，如 帧 / 次）", text: $bindable.unitName)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 180)
-                    .onSubmit { session.recordThroughput() }
+                    .onSubmit { model.recordCalibrationThroughput() }
             }
 
             Text("所有轮次请保持同一任务和同一计量单位，按回车即可保存。")
@@ -462,10 +464,10 @@ struct CalibrationView: View {
 
             GlassEffectContainer(spacing: 10) {
                 HStack(spacing: 10) {
-                    Button("保存本轮结果") { session.recordThroughput() }
+                    Button("保存本轮结果", action: model.recordCalibrationThroughput)
                         .buttonStyle(ClearGlassButtonStyle(prominent: true))
                         .font(.system(size: 13, weight: .semibold))
-                        .disabled(model.busy)
+                        .disabled(model.busy || model.destructiveState)
                     Button("丢弃并重测本轮") {
                         Task { await model.retryCalibrationRound("已丢弃本轮采样，可冷却后重测。") }
                     }
@@ -503,7 +505,7 @@ struct CalibrationView: View {
                         Text("推荐配置 · \(selected.mode.name)")
                             .font(.system(size: 18, weight: .semibold, design: .rounded))
                         Text(
-                            "CPU 热点 P95 为 \(selected.p95.formatted(.number.precision(.fractionLength(1)))) °C，吞吐达基线 \(ratio.formatted(.number.precision(.fractionLength(1))))%，平均转速 \(Int(selected.averageRPM.rounded()).formatted()) RPM（较基线 \(rpmDiff >= 0 ? "+\(rpmDiff)" : "\(rpmDiff)") RPM）。"
+                            "CPU 温度 P95 为 \(selected.p95.formatted(.number.precision(.fractionLength(1)))) °C，吞吐达基线 \(ratio.formatted(.number.precision(.fractionLength(1))))%，平均转速 \(Int(selected.averageRPM.rounded()).formatted()) RPM（较基线 \(rpmDiff >= 0 ? "+\(rpmDiff)" : "\(rpmDiff)") RPM）。"
                         )
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
@@ -527,7 +529,7 @@ struct CalibrationView: View {
                 Label("本次未产生同时达标的推荐档位", systemImage: "exclamationmark.triangle")
                     .font(.system(size: 17, weight: .semibold, design: .rounded))
                     .foregroundStyle(PilotTheme.warningAmber)
-                Text("没有任何一轮同时满足「CPU 热点 P95 ≤ 85 °C」与「吞吐 ≥ 基线 97%」。建议确认散热环境一致后重新校准。")
+                Text("没有任何一轮同时满足「CPU 温度 P95 ≤ 85 °C」与「吞吐 ≥ 基线 97%」。建议确认散热环境一致后重新校准。")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                 Button("重新校准") { model.resetCalibration() }
@@ -541,7 +543,7 @@ struct CalibrationView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("校准已结束")
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
-            Text("风扇已交还系统自动控制。随时可以重新开始三轮校准。")
+            Text("可以重新开始三轮校准。")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
             Button("重新校准") { model.resetCalibration() }
@@ -562,7 +564,7 @@ struct CalibrationView: View {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow {
                     Text("模式")
-                    Text("CPU 热点 P95")
+                    Text("CPU 温度 P95")
                     Text("平均转速")
                     Text("完成量")
                     Text("评估")
@@ -673,10 +675,20 @@ struct CalibrationView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .pilotCard(cornerRadius: 16, tint: PilotTheme.alertRed)
         }
-        if !model.message.isEmpty && session.error != model.message {
+        if model.destructiveState {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(model.activeMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                AutomaticRecoveryButton(model: model)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .pilotCard(cornerRadius: 16, tint: PilotTheme.alertRed)
+        } else if !model.message.isEmpty && session.error != model.message {
             Text(model.message)
                 .font(.system(size: 12.5))
-                .foregroundStyle(model.destructiveState ? PilotTheme.alertRed : .secondary)
+                .foregroundStyle(.secondary)
         }
         if model.approval == .requiresApproval {
             HStack {

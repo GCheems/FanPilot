@@ -5,8 +5,9 @@ import OSLog
 
 final class FanService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.fanpilot.local.hardware")
-    private let hardware = Hardware()
-    private let journal = RecoveryJournal()
+    private let hardware: any FanHardware
+    private let journal: any FanRecoveryJournal
+    private let consoleUser: @Sendable () -> uid_t?
     private let logger = Logger(subsystem: "com.fanpilot.local", category: "fan")
     private var clock: DispatchSourceTimer?
     private var ownership: FanOwnership?
@@ -28,6 +29,15 @@ final class FanService: @unchecked Sendable {
     private var releaseAttempts = 0
 
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+    init(
+        hardware: any FanHardware = Hardware(), journal: any FanRecoveryJournal = RecoveryJournal(),
+        consoleUser: @escaping @Sendable () -> uid_t? = { FanService.consoleUID }
+    ) {
+        self.hardware = hardware
+        self.journal = journal
+        self.consoleUser = consoleUser
+    }
 
     func start(powerReady: Bool) {
         queue.sync {
@@ -79,7 +89,7 @@ final class FanService: @unchecked Sendable {
 
     func handle(_ raw: String, profile rawProfile: String, client: UUID, uid: uid_t) -> HelperStatus {
         queue.sync {
-            guard uid != 0, uid == Self.consoleUID,
+            guard uid != 0, uid == consoleUser(),
                   let command = HelperCommand(rawValue: raw) else {
                 return HelperStatus(.blocked, "当前会话未获得控制权限")
             }
@@ -91,8 +101,13 @@ final class FanService: @unchecked Sendable {
             case .status:
                 return status()
             case .stop:
+                if phase == .recovery && ownership != nil { hardware.reopen() }
                 if ownership != nil || owner == client { stop() }
-                return status()
+                guard phase != .recovery else { return status() }
+                guard FanReading.isAutomaticMode(hardware.fanMode()) else {
+                    return HelperStatus(.recovery, "尚未确认系统自动。若有其他风扇工具在控制，请先用原工具切回系统自动。", verified: verified)
+                }
+                return HelperStatus(.automatic, message, verified: verified, automaticConfirmed: true)
             case .probe, .start:
                 guard let candidate = Profile(rawValue: rawProfile) else {
                     return HelperStatus(.blocked, "未知的控制曲线")
@@ -110,7 +125,10 @@ final class FanService: @unchecked Sendable {
     }
 
     private func status() -> HelperStatus {
-        HelperStatus(phase, message, verified: verified, rpm: ownership?.lastTarget)
+        let automaticConfirmed = phase == .automatic && owner == nil && ownership == nil &&
+            FanReading.isAutomaticMode(hardware.fanMode())
+        return HelperStatus(phase, message, verified: verified, rpm: ownership?.lastTarget,
+                            automaticConfirmed: automaticConfirmed)
     }
 
     private func begin(_ command: HelperCommand, profile: Profile, client: UUID, uid: uid_t) -> HelperStatus {
@@ -165,13 +183,15 @@ final class FanService: @unchecked Sendable {
     }
 
     private func tick() {
+        guard !sleeping else { return }
         if phase == .recovery, ownership != nil, releaseAttempts < 5 {
             releaseAttempts += 1
+            hardware.reopen()
             stop(message: "已恢复系统自动", retry: true)
             return
         }
-        guard !sleeping, owner != nil else { return }
-        guard now - lastHeartbeat <= 6, Self.consoleUID == ownerUID else {
+        guard owner != nil else { return }
+        guard now - lastHeartbeat <= 6, consoleUser() == ownerUID else {
             stop(message: "会话已失效，已结束控制")
             return
         }
@@ -271,10 +291,10 @@ final class FanService: @unchecked Sendable {
 
         if needsModeChange {
             try hardware.setMode(1)
-            guard confirm({ $0.mode == 1 }) else { throw ControlError.modeReadback }
+            guard confirm({ hardware.fanMode() == 1 }) else { throw ControlError.modeReadback }
         }
         try hardware.setTarget(boundedRPM)
-        guard confirm({ $0.mode == 1 && abs(($0.target ?? 0) - boundedRPM) <= 30 }) else {
+        guard confirm({ hardware.fanMode() == 1 && abs((hardware.fanTarget() ?? 0) - boundedRPM) <= 30 }) else {
             throw ControlError.targetReadback
         }
         next.pendingTarget = nil
@@ -305,7 +325,7 @@ final class FanService: @unchecked Sendable {
             self.message = message
         } catch {
             self.phase = .recovery
-            self.message = "未能确认系统自动，请使用原风扇工具切回自动。\(error)"
+            self.message = "尚未确认系统自动。\(error)"
             verified = false
             logger.error("Failed to confirm automatic mode: \(String(describing: error), privacy: .public)")
         }
@@ -313,8 +333,9 @@ final class FanService: @unchecked Sendable {
 
     private func release() throws {
         guard let ownership else { return }
-        let fan = hardware.fan()
-        switch ownership.recovery(for: fan?.mode, target: fan?.target) {
+        let mode = hardware.fanMode()
+        let target = mode == 1 ? hardware.fanTarget() : nil
+        switch ownership.recovery(for: mode, target: target) {
         case .restoreAutomatic:
             try hardware.setMode(0)
         case .alreadyAutomatic:
@@ -324,20 +345,33 @@ final class FanService: @unchecked Sendable {
         case .unreadable:
             throw ControlError.modeReadback
         }
-        guard confirm({ $0.mode == 0 || $0.mode == 3 }) else { throw ControlError.modeReadback }
+        guard confirm({ FanReading.isAutomaticMode(hardware.fanMode()) }) else { throw ControlError.modeReadback }
         try journal.clear()
         self.ownership = nil
         logger.notice("Automatic fan control confirmed.")
     }
 
-    private func confirm(_ predicate: (FanReading) -> Bool) -> Bool {
+    private func confirm(_ predicate: () -> Bool) -> Bool {
         for index in 0...8 {
             if index > 0 { Thread.sleep(forTimeInterval: 0.10) }
-            if let sample = hardware.fan(), predicate(sample) { return true }
+            if predicate() { return true }
         }
         return false
     }
 }
+
+protocol FanHardware {
+    var identity: HardwareIdentity { get }
+    func reopen()
+    func telemetry() -> Telemetry
+    func fanMode() -> UInt8?
+    func fanTarget() -> Double?
+    func verifyControlHardware(_ reading: FanReading) -> Bool
+    func setMode(_ mode: UInt8) throws
+    func setTarget(_ rpm: Double) throws
+}
+
+extension Hardware: FanHardware {}
 
 private enum ControlError: Error, CustomStringConvertible {
     case invalidState, modeReadback, targetReadback, foreignTarget

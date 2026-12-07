@@ -102,9 +102,26 @@ final class CalibrationSession {
         }
     }
 
-    func sample(_ sample: Telemetry, now: TimeInterval) -> Bool {
+    func sample(_ sample: Telemetry, now: TimeInterval, controlPhase: ControlPhase) -> Bool {
         guard stage == .running else { return false }
-        elapsed = min(360, now - startedAt)
+        guard (sample.thermalState == .nominal || sample.thermalState == .fair),
+              (sample.controlTemperature ?? 0) < 97 else {
+            retryCurrentRound("达到温度或热压力保护条件，本轮已中止。冷却后可重测本轮。")
+            return false
+        }
+        if mode == .system {
+            guard sample.fan?.isAutomaticMode == true else {
+                let reason = sample.fan?.mode == 1
+                    ? "其他控制器接管了风扇，无法记录系统自动基线。"
+                    : "无法确认风扇处于系统自动模式，请在读数恢复后重测基线。"
+                retryCurrentRound(reason)
+                return false
+            }
+        } else if !controlPhase.isAdaptiveControl {
+            retryCurrentRound("无法确认本轮的自适应控制仍在运行，请在风扇恢复后重测。")
+            return false
+        }
+        elapsed = min(360, max(0, now - startedAt))
         if elapsed >= 180, let temperature = sample.cpu, sample.gpu != nil, let speed = sample.fan?.actual {
             temperatures.append(temperature)
             speeds.append(speed)

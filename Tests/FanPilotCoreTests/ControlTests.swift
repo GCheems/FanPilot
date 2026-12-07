@@ -90,12 +90,23 @@ struct ControlTests {
         #expect(ownership.recovery(for: 1, target: 1800) == .restoreAutomatic)
         #expect(ownership.recovery(for: 3, target: nil) == .alreadyAutomatic)
         #expect(ownership.recovery(for: nil, target: nil) == .unreadable)
+        #expect(ownership.recovery(for: 1, target: nil) == .unreadable)
         #expect(ownership.recovery(for: 1, target: 2300) == .conflictingTarget)
         ownership.lastTarget = 1800
         ownership.pendingTarget = 2200
         #expect(ownership.recovery(for: 1, target: 1800) == .restoreAutomatic)
         #expect(ownership.recovery(for: 1, target: 2200) == .restoreAutomatic)
         #expect(ownership.recovery(for: 1, target: 1000) == .conflictingTarget)
+    }
+
+    @Test func helperStatusDecodesResponsesThatPredateAutomaticConfirmation() throws {
+        let legacy = #"{"phase":"automatic","message":"","verified":true}"#
+        let status = try #require(HelperStatus.decode(legacy))
+        #expect(status.phase == .automatic)
+        #expect(status.automaticConfirmed == nil)
+
+        let confirmed = HelperStatus(.automatic, verified: true, automaticConfirmed: true)
+        #expect(HelperStatus.decode(confirmed.encoded()) == confirmed)
     }
 
     @Test func recommendationUsesTemperatureThroughputAndSpeed() throws {
