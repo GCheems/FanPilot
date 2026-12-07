@@ -22,16 +22,19 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     public let requestedRPM: Double?
     // Older helpers omit this field. Authorization removal requires a positive readback.
     public let automaticConfirmed: Bool?
+    // A probe was deferred, or was safely released, because telemetry was temporarily unsuitable.
+    public let probeConditionsPending: Bool?
 
     public init(
         _ phase: ControlPhase, _ message: String = "", verified: Bool = false,
-        rpm: Double? = nil, automaticConfirmed: Bool? = nil
+        rpm: Double? = nil, automaticConfirmed: Bool? = nil, probeConditionsPending: Bool? = nil
     ) {
         self.phase = phase
         self.message = message
         self.verified = verified
         requestedRPM = rpm
         self.automaticConfirmed = automaticConfirmed
+        self.probeConditionsPending = probeConditionsPending
     }
 
     public func encoded() -> String {

@@ -3,6 +3,7 @@ import Foundation
 import IOKit
 
 public struct FanReading: Equatable, Sendable {
+    public static let maximumProbeTemperature = 70.0
     public var actual: Double
     public var target: Double?
     public var minimum: Double?
@@ -15,7 +16,7 @@ public struct FanReading: Equatable, Sendable {
 
     public func canRunProbe(at temperature: Double) -> Bool {
         guard let target else { return false }
-        return temperature <= 65 && max(actual, target) <= 1600
+        return temperature <= Self.maximumProbeTemperature && max(actual, target) <= 1600
     }
 }
 

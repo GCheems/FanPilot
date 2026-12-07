@@ -11,15 +11,15 @@ struct PilotModelTests {
         let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed), HelperStatus(.automatic)])
         let model = makeModel(helper: helper, daemon: RegistrationStub())
 
-        await model.activateAdaptiveAtLaunchIfReady()
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands.isEmpty)
 
         await model.processSample(reading(cpu: 72), now: 0)
-        await model.activateAdaptiveAtLaunchIfReady()
+        await model.activatePendingAdaptiveIfReady()
         #expect(model.status.phase == .armed)
 
         await model.stopControl()
-        await model.activateAdaptiveAtLaunchIfReady()
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands == [.status, .start, .stop])
         #expect(model.status.phase == .automatic)
     }
@@ -31,17 +31,17 @@ struct PilotModelTests {
         let model = makeModel(helper: helper, daemon: daemon)
 
         await model.processSample(reading(cpu: 72), now: 0)
-        await model.activateAdaptiveAtLaunchIfReady()
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands.isEmpty)
 
         daemon.status = .enabled
         model.refreshApproval()
-        await model.activateAdaptiveAtLaunchIfReady()
-        await model.activateAdaptiveAtLaunchIfReady()
+        await model.activatePendingAdaptiveIfReady()
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands == [.status])
 
-        await model.processSample(reading(), now: 2)
-        await model.activateAdaptiveAtLaunchIfReady()
+        await model.processSample(reading(cpu: 70), now: 2)
+        await model.activatePendingAdaptiveIfReady()
         #expect(model.status.phase == .probing)
         await model.processSample(reading(), now: 4)
         #expect(helper.commands == [.status, .status, .probe, .status, .start])
@@ -52,17 +52,78 @@ struct PilotModelTests {
         let helper = HelperStub([nil, HelperStatus(.automatic, verified: true), HelperStatus(.armed)])
         let model = makeModel(helper: helper, daemon: RegistrationStub())
         await model.processSample(reading(), now: 0)
-        await model.activateAdaptiveAtLaunchIfReady(now: 0)
+        await model.activatePendingAdaptiveIfReady(now: 0)
         #expect(helper.commands == [.status])
         #expect(model.status.phase == .automatic)
         #expect(!model.destructiveState)
         #expect(!model.activeMessage.isEmpty)
 
-        await model.activateAdaptiveAtLaunchIfReady(now: 4)
+        await model.activatePendingAdaptiveIfReady(now: 4)
         #expect(helper.commands == [.status])
-        await model.activateAdaptiveAtLaunchIfReady(now: 6)
+        await model.activatePendingAdaptiveIfReady(now: 6)
         #expect(helper.commands == [.status, .status, .start])
         #expect(model.status.phase == .armed)
+    }
+
+    @Test func manualAdaptiveRequestWaitsForBothTemperatureAndSpeedAndStartsAfterTheProbe() async {
+        let helper = HelperStub([HelperStatus(.automatic), HelperStatus(.automatic), HelperStatus(.probing),
+                                 HelperStatus(.automatic, verified: true), HelperStatus(.armed)])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(cpu: 81.7), now: 0)
+        await model.enableAdaptive()
+        #expect(model.isWaitingForAdaptive)
+        #expect(model.status.phase == .automatic)
+
+        await model.processSample(reading(cpu: 70.1), now: 2)
+        await model.activatePendingAdaptiveIfReady(now: 2)
+        await model.processSample(reading(cpu: 70, speed: 1601), now: 4)
+        await model.activatePendingAdaptiveIfReady(now: 4)
+        #expect(helper.commands == [.status])
+
+        await model.processSample(reading(cpu: 70, speed: 1600), now: 6)
+        await model.activatePendingAdaptiveIfReady(now: 6)
+        #expect(model.status.phase == .probing)
+        await model.processSample(reading(cpu: 69), now: 8)
+        #expect(model.status.phase == .armed)
+        #expect(!model.isWaitingForAdaptive)
+        #expect(helper.commands == [.status, .status, .probe, .status, .start])
+    }
+
+    @Test func cancellingACoolingRequestPreventsAutomaticActivation() async {
+        let helper = HelperStub([HelperStatus(.automatic)])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(cpu: 80), now: 0)
+        await model.enableAdaptive()
+        #expect(model.isWaitingForAdaptive)
+
+        model.cancelPendingAdaptive()
+        await model.processSample(reading(cpu: 69), now: 2)
+        await model.activatePendingAdaptiveIfReady(now: 2)
+        #expect(helper.commands == [.status])
+        #expect(!model.isWaitingForAdaptive)
+        #expect(model.activeMessage.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func retriesWhenTheHelperFindsConditionsHaveWorsened(beforeProbe: Bool) async {
+        let automatic = HelperStatus(.automatic)
+        let probing = HelperStatus(.probing)
+        let hot = HelperStatus(.blocked, probeConditionsPending: true)
+        let initialReplies = beforeProbe ? [automatic, hot] : [automatic, probing, hot]
+        let helper = HelperStub(initialReplies + [automatic, probing, HelperStatus(.automatic, verified: true), HelperStatus(.armed)])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(cpu: 70), now: 0)
+        await model.enableAdaptive()
+        await model.processSample(reading(cpu: 70.1), now: 2)
+        await model.activatePendingAdaptiveIfReady(now: 2)
+        #expect(model.isWaitingForAdaptive)
+        #expect(helper.commands == (beforeProbe ? [.status, .probe] : [.status, .probe, .status]))
+
+        await model.processSample(reading(cpu: 69), now: 4)
+        await model.activatePendingAdaptiveIfReady(now: 4)
+        await model.processSample(reading(cpu: 69), now: 6)
+        #expect(model.status.phase == .armed)
+        #expect(!model.isWaitingForAdaptive)
     }
 
     @Test func existingControlStillRequiresRecoveryAfterConnectionLoss() async {

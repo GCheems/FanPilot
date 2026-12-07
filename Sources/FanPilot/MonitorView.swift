@@ -473,7 +473,13 @@ struct MonitorView: View {
                         .foregroundStyle(model.destructiveState ? Color.primary : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    if !model.destructiveState && !model.message.isEmpty {
+                    if model.isWaitingForAdaptive {
+                        Button("取消等待", action: model.cancelPendingAdaptive)
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .fixedSize()
+                    } else if !model.destructiveState && !model.message.isEmpty {
                         Button {
                             withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { model.dismissMessage() }
                         } label: {

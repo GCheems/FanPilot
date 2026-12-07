@@ -47,6 +47,30 @@ struct FanServiceTests {
         #expect(hardware.fanMode() == mode)
     }
 
+    @Test(arguments: [70.0, 70.1])
+    func probeCanStartAtSeventyButReturnsToAutomaticIfTemperatureRises(finalTemperature: Double) throws {
+        let fixture = ServiceFixture()
+        fixture.hardware.setTemperatures(cpu: 70.1, gpuKeys: 2)
+        let blocked = fixture.request(.probe)
+        #expect(blocked.phase == .blocked)
+        #expect(blocked.probeConditionsPending == true)
+        #expect(fixture.hardware.fanMode() == 0)
+
+        fixture.hardware.setTemperatures(cpu: 70, gpuKeys: 2)
+        let probing = fixture.request(.probe)
+        #expect(probing.phase == .probing)
+        #expect(probing.requestedRPM == 1800)
+
+        fixture.hardware.setTemperatures(cpu: finalTemperature, gpuKeys: 2)
+        let finished = fixture.tick(at: 1)
+        let passed = finalTemperature == 70
+        #expect(finished.phase == (passed ? .automatic : .blocked))
+        #expect(finished.verified == passed)
+        #expect((finished.probeConditionsPending == true) == !passed)
+        #expect(fixture.hardware.fanMode() == 0)
+        #expect(try fixture.journal.load() == nil)
+    }
+
     @Test func temperatureLossWhileControllingHoldsTheTargetBeforeReturningToAutomatic() throws {
         let fixture = ServiceFixture()
         try fixture.arm()

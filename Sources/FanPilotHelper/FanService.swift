@@ -36,6 +36,7 @@ final class FanService: @unchecked Sendable {
     private var verification: TargetVerification?
     private var probeDeadline: TimeInterval?
     private var probeTarget: Double?
+    private var probeConditionsPending = false
     private var releaseAttempts = 0
 
     private var now: TimeInterval { uptime() }
@@ -180,7 +181,7 @@ final class FanService: @unchecked Sendable {
         let automaticConfirmed = phase == .automatic && owner == nil && ownership == nil &&
             FanReading.isAutomaticMode(hardware.fanMode())
         return HelperStatus(phase, temperatureWarning ?? message, verified: verified, rpm: ownership?.lastTarget,
-                            automaticConfirmed: automaticConfirmed)
+                            automaticConfirmed: automaticConfirmed, probeConditionsPending: probeConditionsPending ? true : nil)
     }
 
     private func begin(_ command: HelperCommand, profile: Profile, client: UUID, uid: uid_t) -> HelperStatus {
@@ -204,18 +205,22 @@ final class FanService: @unchecked Sendable {
         }
         let sample = hardware.telemetry()
         guard sample.thermalState == .nominal || sample.thermalState == .fair else {
-            return HelperStatus(.blocked, "系统热压力较高，请在冷却后重试。", verified: verified)
+            return HelperStatus(.blocked, "系统热压力较高，请在冷却后重试。", verified: verified,
+                                probeConditionsPending: command == .probe ? true : nil)
         }
         guard let raw = sample.controlTemperature else {
             let affected = incompleteTemperatureGroups(in: sample)
-            return HelperStatus(.blocked, "\(affected) 温度读数不完整，请在读数恢复后重试。", verified: verified)
+            return HelperStatus(.blocked, "\(affected) 温度读数不完整，请在读数恢复后重试。", verified: verified,
+                                probeConditionsPending: command == .probe ? true : nil)
         }
         guard let fan = sample.fan, fan.target != nil, hardware.verifyControlHardware(fan), fan.isAutomaticMode else {
             return HelperStatus(.blocked, "需要有效的风扇读数和系统自动风扇模式。", verified: verified)
         }
         if command == .probe && !fan.canRunProbe(at: raw) {
-            return HelperStatus(.blocked, "请停止重负载，待温度和转速回落后再自检", verified: verified)
+            return HelperStatus(.blocked, "请停止重负载，待温度和转速回落后再自检", verified: verified,
+                                probeConditionsPending: true)
         }
+        probeConditionsPending = false
         self.profile = profile
         owner = client
         ownerUID = uid
@@ -254,7 +259,7 @@ final class FanService: @unchecked Sendable {
         }
         let sample = hardware.telemetry()
         guard sample.thermalState == .nominal || sample.thermalState == .fair else {
-            stop(message: "系统热压力较高，已交还 macOS", phase: .blocked)
+            stop(message: "系统热压力较高，已交还 macOS", phase: .blocked, probeConditionsPending: phase == .probing)
             return
         }
         guard let fan = sample.fan, let bounds = fan.bounds, let target = fan.target,
@@ -337,11 +342,13 @@ final class FanService: @unchecked Sendable {
 
     private func checkProbe(_ sample: Telemetry, fan: FanReading) {
         guard let temperature = sample.controlTemperature else {
-            stop(message: "\(incompleteTemperatureGroups(in: sample)) 温度读数不完整，自检已停止", phase: .blocked)
+            stop(message: "\(incompleteTemperatureGroups(in: sample)) 温度读数不完整，自检已停止",
+                 phase: .blocked, probeConditionsPending: true)
             return
         }
-        guard let goal = probeTarget, let deadline = probeDeadline, temperature <= 70 else {
-            stop(message: "自检已停止，请等待机器冷却", phase: .blocked)
+        guard let goal = probeTarget, let deadline = probeDeadline, temperature <= FanReading.maximumProbeTemperature else {
+            stop(message: "自检已停止，请等待机器冷却", phase: .blocked,
+                 probeConditionsPending: temperature > FanReading.maximumProbeTemperature)
             return
         }
         if abs(fan.actual - goal) <= 170 {
@@ -391,11 +398,15 @@ final class FanService: @unchecked Sendable {
         logger.info("Verified target \(boundedRPM, privacy: .public) RPM.")
     }
 
-    private func stop(message: String = "", phase requestedPhase: ControlPhase = .automatic, retry: Bool = false) {
+    private func stop(
+        message: String = "", phase requestedPhase: ControlPhase = .automatic, retry: Bool = false,
+        probeConditionsPending: Bool = false
+    ) {
         owner = nil
         ownerUID = nil
         probeTarget = nil
         probeDeadline = nil
+        self.probeConditionsPending = false
         verification = nil
         policy = ControlPolicy()
         temperatureWarning = nil
@@ -405,6 +416,7 @@ final class FanService: @unchecked Sendable {
             try release()
             phase = requestedPhase
             self.message = message
+            self.probeConditionsPending = probeConditionsPending
         } catch {
             self.phase = .recovery
             self.message = "尚未确认系统自动。\(error)"
