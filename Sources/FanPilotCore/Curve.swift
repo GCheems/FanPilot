@@ -10,8 +10,8 @@ public enum Profile: String, CaseIterable, Codable, Sendable, Identifiable {
     public var name: String {
         switch self {
         case .balanced: "均衡"
-        case .quieter: "偏静音"
-        case .cooler: "偏降温"
+        case .quieter: "静音"
+        case .cooler: "狂暴"
         }
     }
 
