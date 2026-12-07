@@ -10,6 +10,7 @@ struct ApplicationCPUPopover: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var rows: [Row]?
     @ScaledMetric(relativeTo: .body) private var rowHeight = 32.0
 
@@ -67,20 +68,32 @@ struct ApplicationCPUPopover: View {
                     }
                 }
                 .frame(height: CGFloat(min(rows.count, 7)) * rowHeight)
+            } else if rows == nil {
+                samplingIndicator
             } else {
-                Text(rows == nil ? "正在采样…" : "暂时无法读取应用 CPU 占用")
+                Text("暂时无法读取应用 CPU 占用")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 2 * rowHeight)
             }
-
-            Divider()
-            Text("每 2 秒更新 · 100% 代表一个逻辑核心")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
         .padding(14)
         .frame(width: 300)
         .task { await sampleApplications() }
+    }
+
+    private var samplingIndicator: some View {
+        FanRotorIcon(tier: reduceMotion ? nil : .high, emphasized: true)
+            .frame(width: 20, height: 20)
+            .scaleEffect(1.5)
+            .frame(width: 42, height: 42)
+            .background(Color.accentColor.opacity(0.12), in: .circle)
+            .overlay {
+                Circle().strokeBorder(Color.accentColor.opacity(0.35), lineWidth: 1)
+            }
+            .frame(maxWidth: .infinity, minHeight: 2 * rowHeight)
+            .accessibilityRepresentation {
+                ProgressView("正在采样应用 CPU 占用")
+            }
     }
 
     private func sampleApplications() async {
