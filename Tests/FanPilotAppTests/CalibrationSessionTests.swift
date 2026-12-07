@@ -70,6 +70,24 @@ struct CalibrationSessionTests {
         #expect(session.validSampleCount == 0)
     }
 
+    @Test func abandoningCalibrationClearsVerifiedResultsAndTheCurrentRound() {
+        let session = CalibrationSession()
+        #expect(session.begin(reading(cpu: 52, speed: 1000), now: 0))
+        finish(session, starting: 0, temperature: 80, speed: 1000, work: 100)
+        #expect(session.results.count == 1)
+        session.unitName = "项"
+
+        session.cancel()
+
+        #expect(session.stage == .cancelled)
+        #expect(session.mode == .system)
+        #expect(session.results.isEmpty)
+        #expect(session.recommendation == nil)
+        #expect(session.baselineStartTemperature == nil)
+        #expect(session.validSampleCount == 0)
+        #expect(session.unitName.isEmpty)
+    }
+
     @Test(arguments: [UInt8?.none, 1, 2])
     func unknownOrManualFanModeInvalidatesBaseline(mode: UInt8?) {
         let session = CalibrationSession()

@@ -33,6 +33,10 @@ struct CurvePreviewView: View {
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(target != nil ? Color.primary : Color.secondary)
                         .monospacedDigit()
+                } else if sample?.adaptiveTemperature != nil {
+                    Text("温度读数不完整")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -73,7 +77,7 @@ struct CurvePreviewView: View {
                     .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
                 }
 
-                if let temp = sample?.controlTemperature, let rpm = sample?.fan?.actual {
+                if let temp = sample?.adaptiveTemperature, let rpm = sample?.fan?.actual {
                     let x = min(98, max(55, temp))
                     let y = min(bounds.maximum, max(bounds.minimum, rpm))
                     let dotColor: Color = isAdaptiveActive ? .accentColor : .primary

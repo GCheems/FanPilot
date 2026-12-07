@@ -5,40 +5,40 @@ import Testing
 @testable import FanPilotHelper
 
 struct FanServiceTests {
-    @Test func interruptedControlRestoresAutomaticWithNoActualRPM() {
+    @Test func interruptedControlRestoresAutomaticWithNoActualRPM() throws {
         let hardware = HardwareStub(mode: 1, target: 1800)
         let journal = JournalStub(ownership: ownership())
         let service = FanService(hardware: hardware, journal: journal, consoleUser: { 501 })
 
         #expect(hardware.telemetry().fan == nil)
-        service.start(powerReady: true)
+        service.start(powerReady: true, automaticallyTick: false)
 
         #expect(hardware.fanMode() == 0)
-        #expect(journal.load() == nil)
+        #expect(try journal.load() == nil)
         let reply = service.handle("stop", profile: "balanced", client: UUID(), uid: 501)
         #expect(reply.phase == .automatic)
         #expect(reply.automaticConfirmed == true)
     }
 
-    @Test func conflictingTargetKeepsRecoveryJournalAndManualMode() {
+    @Test func conflictingTargetKeepsRecoveryJournalAndManualMode() throws {
         let hardware = HardwareStub(mode: 1, target: 2200)
         let journal = JournalStub(ownership: ownership())
         let service = FanService(hardware: hardware, journal: journal, consoleUser: { 501 })
-        service.start(powerReady: true)
+        service.start(powerReady: true, automaticallyTick: false)
 
         let reply = service.handle("stop", profile: "balanced", client: UUID(), uid: 501)
 
         #expect(reply.phase == .recovery)
         #expect(reply.automaticConfirmed != true)
         #expect(hardware.fanMode() == 1)
-        #expect(journal.load()?.lastTarget == 1800)
+        #expect(try journal.load()?.lastTarget == 1800)
     }
 
     @Test(arguments: [UInt8?.none, 1, 2, 3])
     func stopWithoutLocalOwnershipRequiresCurrentAutomaticMode(mode: UInt8?) {
         let hardware = HardwareStub(mode: mode, target: nil)
         let service = FanService(hardware: hardware, journal: JournalStub(), consoleUser: { 501 })
-        service.start(powerReady: true)
+        service.start(powerReady: true, automaticallyTick: false)
 
         let reply = service.handle("stop", profile: "balanced", client: UUID(), uid: 501)
 
@@ -47,49 +47,138 @@ struct FanServiceTests {
         #expect(hardware.fanMode() == mode)
     }
 
-    @Test func temperatureLossWhileControllingHoldsTheTargetBeforeReturningToAutomatic() async throws {
-        let hardware = HardwareStub(mode: 0, target: 1000, readsFan: true)
-        let journal = JournalStub()
-        let service = FanService(hardware: hardware, journal: journal, consoleUser: { 501 })
-        service.start(powerReady: true)
-        defer { service.shutdown() }
-        let client = UUID()
-        func request(_ command: String) -> HelperStatus {
-            service.handle(command, profile: "balanced", client: client, uid: 501)
-        }
-        func waitForStatus(where matches: (HelperStatus) -> Bool) async throws -> HelperStatus {
-            let clock = ContinuousClock()
-            let deadline = clock.now + .seconds(8)
-            var reply = request("status")
-            while !matches(reply) && clock.now < deadline {
-                try await clock.sleep(for: .milliseconds(100))
-                reply = request("status")
-            }
-            try #require(matches(reply))
-            return reply
-        }
-
-        try #require(request("probe").phase == .probing)
-        _ = try await waitForStatus { $0.verified && $0.phase == .automatic }
-        try #require(request("start").phase == .armed)
-        hardware.setTemperatures(cpu: 97, gpuKeys: 2)
-        let controlling = try await waitForStatus { $0.phase == .controlling }
+    @Test func temperatureLossWhileControllingHoldsTheTargetBeforeReturningToAutomatic() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 97, gpuKeys: 2)
+        let controlling = fixture.tick(at: 3)
+        #expect(controlling.phase == .controlling)
         #expect(controlling.requestedRPM == 4900)
 
-        hardware.setTemperatures(cpu: 52, gpuKeys: 1)
-        let partial = try await waitForStatus { $0.message.contains("暂缓降速") }
+        fixture.hardware.setTemperatures(cpu: 52, gpuKeys: 1)
+        let partial = fixture.tick(at: 5)
         #expect(partial.phase == .controlling)
         #expect(partial.requestedRPM == 4900)
-        #expect(hardware.fanMode() == 1)
+        #expect(partial.message.contains("暂缓降速"))
+        #expect(fixture.hardware.fanMode() == 1)
 
-        hardware.setTemperatures(cpu: 52, gpuKeys: 0)
-        let holding = try await waitForStatus { $0.message.contains("GPU 温度读数不足") }
+        fixture.hardware.setTemperatures(cpu: 52, gpuKeys: 0)
+        let holding = fixture.tick(at: 7)
         #expect(holding.phase == .controlling)
         #expect(holding.requestedRPM == 4900)
-        let stopped = try await waitForStatus { $0.phase == .blocked }
+        #expect(holding.message.contains("GPU 温度读数不足"))
+        let stopped = fixture.tick(at: 11)
+        #expect(stopped.phase == .blocked)
         #expect(stopped.message == "GPU 温度读数持续不完整，风扇已交还 macOS")
+        #expect(fixture.hardware.fanMode() == 0)
+        #expect(try fixture.journal.load() == nil)
+    }
+
+    @Test(arguments: [false, true])
+    func recoveryRetriesJournalPreparationAndLoading(failsPreparing: Bool) throws {
+        let hardware = HardwareStub(mode: 1, target: 1800)
+        let journal = JournalStub(ownership: ownership(), failPrepare: failsPreparing, failLoad: !failsPreparing)
+        let fixture = ServiceFixture(hardware: hardware, journal: journal)
+        #expect(fixture.request(.status).phase == .recovery)
+        fixture.service.powerChanged(waking: false)
+        fixture.service.powerChanged(waking: true)
+        #expect(fixture.request(.status).phase == .recovery)
+
+        let reply = fixture.request(.stop)
+        #expect(reply.phase == .automatic)
+        #expect(reply.automaticConfirmed == true)
         #expect(hardware.fanMode() == 0)
-        #expect(journal.load() == nil)
+        #expect(try journal.load() == nil)
+    }
+
+    @Test(arguments: [UInt8?.none, 0, 1, 3])
+    func onlyQuarantinesACorruptRecordWhenAutomaticModeIsConfirmed(mode: UInt8?) throws {
+        let hardware = HardwareStub(mode: mode, target: 1800)
+        let journal = JournalStub(corrupt: true)
+        let fixture = ServiceFixture(hardware: hardware, journal: journal)
+        #expect(fixture.request(.status).phase == .recovery)
+
+        let reply = fixture.request(.stop)
+        let automatic = FanReading.isAutomaticMode(mode)
+        #expect(reply.phase == (automatic ? .automatic : .recovery))
+        #expect((reply.automaticConfirmed == true) == automatic)
+        #expect(journal.quarantined == automatic)
+        #expect(hardware.fanMode() == mode)
+    }
+
+    @Test func raisingTargetsRequiresFreshMotionAndKeepsTheOriginalVerificationDeadline() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 94, gpuKeys: 2)
+        _ = fixture.tick(at: 3)
+        _ = fixture.tick(at: 5)
+        fixture.hardware.setActual(1000)
+        #expect(fixture.tick(at: 7).requestedRPM == 1600)
+        fixture.hardware.setActual(1100)
+        #expect(fixture.tick(at: 9).requestedRPM == 2200)
+        #expect(fixture.tick(at: 11).requestedRPM == 2200)
+        #expect(fixture.tick(at: 13).phase == .controlling)
+        let stopped = fixture.tick(at: 15)
+        #expect(stopped.phase == .blocked)
+        #expect(stopped.message.contains("实测转速未跟随目标"))
+        #expect(fixture.hardware.fanMode() == 0)
+    }
+
+    @Test func emergencyTemperatureCanRequestMaximumWhileVerifying() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 94, gpuKeys: 2)
+        _ = fixture.tick(at: 3)
+        _ = fixture.tick(at: 5)
+        fixture.hardware.setActual(1000)
+        #expect(fixture.tick(at: 7).requestedRPM == 1600)
+        fixture.hardware.setTemperatures(cpu: 97, gpuKeys: 2)
+        #expect(fixture.tick(at: 9).requestedRPM == 4900)
+    }
+
+    @Test func failedTargetWriteRestoresAutomaticUsingThePendingRecord() throws {
+        let fixture = ServiceFixture()
+        fixture.hardware.rejectNextTargetWrite()
+        let result = fixture.request(.probe)
+        #expect(result.phase == .blocked)
+        #expect(fixture.hardware.fanMode() == 0)
+        #expect(try fixture.journal.load() == nil)
+    }
+
+    enum SessionEnd: CaseIterable { case sleep, disconnect, heartbeat, consoleChange }
+
+    @Test(arguments: SessionEnd.allCases)
+    func losingASessionReturnsControlToTheSystem(reason: SessionEnd) throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 97, gpuKeys: 2)
+        #expect(fixture.tick(at: 3).phase == .controlling)
+
+        switch reason {
+        case .sleep:
+            fixture.service.powerChanged(waking: false)
+            fixture.service.powerChanged(waking: true)
+        case .disconnect:
+            fixture.service.disconnect(fixture.client)
+        case .heartbeat:
+            _ = fixture.tick(at: 10, heartbeat: false)
+        case .consoleChange:
+            fixture.console.withLock { $0 = 502 }
+            fixture.service.tick()
+        }
+        let uid: uid_t = reason == .consoleChange ? 502 : 501
+        #expect(fixture.request(.status, uid: uid).automaticConfirmed == true)
+        #expect(fixture.hardware.fanMode() == 0)
+        #expect(try fixture.journal.load() == nil)
+    }
+
+    @Test func nonConsoleUserAndSecondClientCannotInterruptAnOwner() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        #expect(fixture.request(.stop, uid: 502).phase == .blocked)
+        let other = fixture.service.handle("stop", profile: "balanced", client: UUID(), uid: 501)
+        #expect(other.phase == .blocked)
+        #expect(fixture.request(.status).phase == .armed)
     }
 
     private func ownership() -> FanOwnership {
@@ -99,12 +188,48 @@ struct FanServiceTests {
     }
 }
 
+private struct ServiceFixture {
+    let time = OSAllocatedUnfairLock(initialState: TimeInterval.zero)
+    let console = OSAllocatedUnfairLock(initialState: uid_t(501))
+    let client = UUID()
+    let service: FanService
+    let hardware: HardwareStub
+    let journal: JournalStub
+
+    init(hardware: HardwareStub = HardwareStub(mode: 0, target: 1000, readsFan: true), journal: JournalStub = JournalStub()) {
+        self.hardware = hardware
+        self.journal = journal
+        service = FanService(hardware: hardware, journal: journal, consoleUser: { [console] in console.withLock { $0 } },
+                             uptime: { [time] in time.withLock { $0 } })
+        service.start(powerReady: true, automaticallyTick: false)
+    }
+
+    func request(_ command: HelperCommand, uid: uid_t = 501) -> HelperStatus {
+        service.handle(command.rawValue, profile: "balanced", client: client, uid: uid)
+    }
+
+    func tick(at value: TimeInterval, heartbeat: Bool = true) -> HelperStatus {
+        time.withLock { $0 = value }
+        if heartbeat { _ = request(.status) }
+        service.tick()
+        return request(.status)
+    }
+
+    func arm() throws {
+        try #require(request(.probe).phase == .probing)
+        try #require(tick(at: 1).verified)
+        try #require(request(.start).phase == .armed)
+    }
+}
+
 private final class HardwareStub: FanHardware, Sendable {
     private struct State: Sendable {
         var mode: UInt8?
         var target: Double?
         var cpu: Double = 52
         var gpuKeys = 2
+        var actual: Double?
+        var failNextWrite = false
     }
 
     let identity = HardwareIdentity(model: "Mac16,10", systemVersion: "27.2.1", verified: true)
@@ -119,13 +244,15 @@ private final class HardwareStub: FanHardware, Sendable {
     func reopen() {}
     func telemetry() -> Telemetry {
         state.withLock { values in
-            let fan = readsFan ? FanReading(actual: values.target ?? 1000, target: values.target,
+            let fan = readsFan ? FanReading(actual: values.actual ?? values.target ?? 1000, target: values.target,
                                             minimum: 1000, maximum: 4900, mode: values.mode) : nil
             return Telemetry(date: .now, cpuSensors: .init(hottest: values.cpu, available: 12, total: 12),
                              gpuSensors: .init(hottest: values.gpuKeys > 0 ? 48 : nil, available: values.gpuKeys, total: 2),
                              fan: fan, identity: identity, thermalState: .nominal)
         }
     }
+    func setActual(_ rpm: Double) { state.withLock { $0.actual = rpm } }
+    func rejectNextTargetWrite() { state.withLock { $0.failNextWrite = true } }
     func setTemperatures(cpu: Double, gpuKeys: Int) {
         state.withLock {
             $0.cpu = cpu
@@ -135,19 +262,63 @@ private final class HardwareStub: FanHardware, Sendable {
     func fanMode() -> UInt8? { state.withLock { $0.mode } }
     func fanTarget() -> Double? { state.withLock { $0.target } }
     func verifyControlHardware(_ reading: FanReading) -> Bool { readsFan }
-    func setMode(_ mode: UInt8) { state.withLock { $0.mode = mode } }
-    func setTarget(_ rpm: Double) { state.withLock { $0.target = rpm } }
+    func setMode(_ mode: UInt8) {
+        state.withLock {
+            $0.mode = mode
+            if mode == 0 { $0.target = 1000 }
+        }
+    }
+    func setTarget(_ rpm: Double) throws {
+        try state.withLock {
+            if $0.failNextWrite {
+                $0.failNextWrite = false
+                throw CocoaError(.fileWriteUnknown)
+            }
+            $0.target = rpm
+        }
+    }
 }
 
 private final class JournalStub: FanRecoveryJournal {
-    private let record: OSAllocatedUnfairLock<FanOwnership?>
+    private struct State {
+        var ownership: FanOwnership?
+        var failPrepare: Bool
+        var failLoad: Bool
+        var corrupt: Bool
+        var quarantined = false
+    }
+    private let state: OSAllocatedUnfairLock<State>
 
-    init(ownership: FanOwnership? = nil) {
-        record = OSAllocatedUnfairLock(initialState: ownership)
+    init(ownership: FanOwnership? = nil, failPrepare: Bool = false, failLoad: Bool = false, corrupt: Bool = false) {
+        state = OSAllocatedUnfairLock(initialState: State(ownership: ownership, failPrepare: failPrepare,
+                                                         failLoad: failLoad, corrupt: corrupt))
     }
 
-    func prepare() {}
-    func load() -> FanOwnership? { record.withLock { $0 } }
-    func save(_ ownership: FanOwnership) { record.withLock { $0 = ownership } }
-    func clear() { record.withLock { $0 = nil } }
+    var quarantined: Bool { state.withLock { $0.quarantined } }
+    func prepare() throws {
+        try state.withLock {
+            if $0.failPrepare {
+                $0.failPrepare = false
+                throw CocoaError(.fileReadNoPermission)
+            }
+        }
+    }
+    func load() throws -> FanOwnership? {
+        try state.withLock {
+            if $0.corrupt { throw RecoveryJournalError.corruptRecord }
+            if $0.failLoad {
+                $0.failLoad = false
+                throw CocoaError(.fileReadNoPermission)
+            }
+            return $0.ownership
+        }
+    }
+    func save(_ ownership: FanOwnership) { state.withLock { $0.ownership = ownership } }
+    func clear() { state.withLock { $0.ownership = nil } }
+    func quarantineCorruptRecord() {
+        state.withLock {
+            $0.corrupt = false
+            $0.quarantined = true
+        }
+    }
 }

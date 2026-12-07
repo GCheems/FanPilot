@@ -2,6 +2,9 @@ import FanPilotCore
 import Foundation
 
 struct HistoryPlotData {
+    // The hidden monitor samples every four seconds. Allow one late interval
+    // while still breaking at missing sensor readings and longer interruptions.
+    private static let maxContinuityGap: TimeInterval = 9
     enum Metric: String, CaseIterable, Identifiable {
         case temperature = "温度"
         case fan = "转速"
@@ -32,7 +35,7 @@ struct HistoryPlotData {
     let xDomain: ClosedRange<Date>
     let yDomain: ClosedRange<Double>
 
-    init?(history: [Telemetry], metric: Metric, duration: TimeInterval) {
+    init?(history: [Telemetry], metric: Metric, duration: TimeInterval, historyBreaks: Set<Date> = []) {
         guard let end = history.last?.date else { return nil }
         self.metric = metric
         self.duration = duration
@@ -45,8 +48,9 @@ struct HistoryPlotData {
             visible.sort { $0.date < $1.date }
         }
         samples = visible
-        let rawPrimary = Self.points(from: visible, startingAfter: 0, value: metric.primary)
-        let rawSecondary = Self.points(from: visible, startingAfter: rawPrimary.last?.segment ?? 0, value: metric.secondary)
+        let rawPrimary = Self.points(from: visible, startingAfter: 0, historyBreaks: historyBreaks, value: metric.primary)
+        let rawSecondary = Self.points(from: visible, startingAfter: rawPrimary.last?.segment ?? 0,
+                                       historyBreaks: historyBreaks, value: metric.secondary)
         guard rawPrimary.count + rawSecondary.count > 2 else { return nil }
         let bucketWidth = (duration + 4) / 80
         primary = Self.renderingPoints(rawPrimary, startingAt: cutoff, bucketWidth: bucketWidth)
@@ -71,6 +75,7 @@ struct HistoryPlotData {
     }
 
     private static func points(from samples: [Telemetry], startingAfter firstSegment: Int,
+                               historyBreaks: Set<Date>,
                                value: (Telemetry) -> Double?) -> [Point] {
         var points: [Point] = []
         points.reserveCapacity(samples.count)
@@ -81,7 +86,9 @@ struct HistoryPlotData {
                 last = nil
                 continue
             }
-            if last.map({ sample.date.timeIntervalSince($0) > 6 }) ?? true { segment += 1 }
+            if historyBreaks.contains(sample.date) || (last.map { sample.date.timeIntervalSince($0) > maxContinuityGap } ?? true) {
+                segment += 1
+            }
             points.append(Point(date: sample.date, value: value, segment: segment))
             last = sample.date
         }

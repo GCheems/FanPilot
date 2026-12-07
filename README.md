@@ -23,8 +23,10 @@ FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。首版以 Mac mi
 
 使用 Xcode 27 或 Swift 6.2 及以上工具链。双击 `Package.swift` 可在 Xcode 打开源码。打包脚本优先使用 `FANPILOT_SIGNING_IDENTITY` 指定的证书，否则使用钥匙串中的第一个有效 Apple Development 证书，并使用同一团队签名应用和辅助进程。
 
+构建和测试脚本将 SwiftPM 缓存及编译临时文件写入项目的 `.build`，打包产物写入 `dist`。在 Atlas 上打开并构建这份工程时，这些目录都位于 Atlas。
+
 ```sh
-swift test
+./Packaging/swiftpm.sh test
 ./Packaging/build-app.sh
 ./dist/FanPilot.app/Contents/MacOS/FanPilot --inspect
 ```

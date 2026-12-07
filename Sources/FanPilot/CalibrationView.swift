@@ -115,21 +115,21 @@ struct CalibrationView: View {
     }
 
     private var liveTelemetryStrip: some View {
-        let cpu = model.sample?.cpu
-        let gpu = model.sample?.gpu
+        let cpu = model.sample?.cpuSensors
+        let gpu = model.sample?.gpuSensors
         let rpm = model.sample?.fan?.actual
 
         return HStack(spacing: 16) {
             telemetryChip(
-                label: "CPU 温度",
-                value: cpu.map { "\($0.formatted(.number.precision(.fractionLength(1)))) °C" } ?? "不可用",
-                color: cpu.map { PilotTheme.cpuTemperatureColor(TemperatureBand(celsius: $0)) } ?? .secondary
+                label: temperatureLabel("CPU 温度", reading: cpu),
+                value: cpu?.hottest.map { "\($0.formatted(.number.precision(.fractionLength(1)))) °C" } ?? "不可用",
+                color: cpu?.hottest.map { PilotTheme.cpuTemperatureColor(TemperatureBand(celsius: $0)) } ?? .secondary
             )
             Divider().frame(height: 22).opacity(0.45)
             telemetryChip(
-                label: "GPU 热点",
-                value: gpu.map { "\($0.formatted(.number.precision(.fractionLength(1)))) °C" } ?? "不可用",
-                color: gpu.map(PilotTheme.temperatureColor) ?? .secondary
+                label: temperatureLabel("GPU 热点", reading: gpu),
+                value: gpu?.hottest.map { "\($0.formatted(.number.precision(.fractionLength(1)))) °C" } ?? "不可用",
+                color: gpu?.hottest.map(PilotTheme.temperatureColor) ?? .secondary
             )
             Divider().frame(height: 22).opacity(0.45)
             telemetryChip(
@@ -153,6 +153,11 @@ struct CalibrationView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 11)
         .pilotCard(cornerRadius: 18)
+    }
+
+    private func temperatureLabel(_ label: String, reading: TemperatureReading?) -> String {
+        guard let reading, reading.isPartial else { return label }
+        return "\(label) · \(reading.available)/\(reading.total)"
     }
 
     private func telemetryChip(label: String, value: String, color: Color) -> some View {
@@ -386,7 +391,7 @@ struct CalibrationView: View {
                     HStack {
                         Text("有效采集").font(.system(size: 11, weight: .semibold))
                         Spacer()
-                        Text("\(session.validSampleCount) / 90 点")
+                        Text("\(session.validSampleCount) 点")
                             .font(.system(size: 10.5, weight: .medium, design: .rounded))
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
@@ -517,7 +522,7 @@ struct CalibrationView: View {
                         Button("应用推荐") { Task { await model.applyRecommendation() } }
                             .buttonStyle(ClearGlassButtonStyle(prominent: true))
                             .font(.system(size: 13, weight: .semibold))
-                            .disabled(model.busy)
+                            .disabled(!model.canApplyRecommendation)
                         Button("重新校准") { model.resetCalibration() }
                             .buttonStyle(ClearGlassButtonStyle())
                             .font(.system(size: 13, weight: .medium))

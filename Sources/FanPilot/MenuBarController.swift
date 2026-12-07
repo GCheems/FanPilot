@@ -9,6 +9,8 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     private let openWindow: (String) -> Void
     private let statusItem: NSStatusItem
     private var popover: NSPopover?
+    private var insideClickMonitor: Any?
+    private var outsideClickMonitor: Any?
     private var lastLabel: MenuBarStatusLabel?
 
     init(model: PilotModel, keyboardFocus: KeyboardFocusVisibility, openWindow: @escaping (String) -> Void) {
@@ -51,7 +53,9 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
 
     private func makePopover() -> NSPopover {
         let panel = NSPopover()
-        panel.behavior = .transient
+        // The status item and popover share one toggle. AppKit's transient dismissal
+        // can close the popover before the status item's mouse-up action arrives.
+        panel.behavior = .applicationDefined
         panel.delegate = self
         let content = MonitorView(model: model, isPopover: true) { [weak self] id in self?.showWindow(id) }
             .environment(keyboardFocus)
@@ -72,23 +76,75 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         if event?.type == .rightMouseUp || (event?.type == .leftMouseUp && event?.modifierFlags.contains(.control) == true) {
             showContextMenu(from: button)
         } else {
-            let panel = popover ?? makePopover()
-            popover = panel
-            if panel.isShown {
-                panel.performClose(nil)
-            } else {
-                panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-                button.highlight(true)
-            }
+            togglePopover(from: button)
+        }
+    }
+
+    private func togglePopover(from button: NSStatusBarButton) {
+        if popover?.isShown == true {
+            closePopover()
+            return
+        }
+        let panel = makePopover()
+        popover = panel
+        panel.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if panel.isShown {
+            button.highlight(true)
+            monitorPopoverEvents(panel, button: button)
         }
     }
 
     func popoverDidClose(_ notification: Notification) {
+        guard let panel = notification.object as? NSPopover, panel === popover else { return }
+        clearPopover()
+    }
+
+    private func closePopover() {
+        guard let panel = popover else { return }
+        clearPopover()
+        panel.close()
+    }
+
+    private func clearPopover() {
+        removePopoverEventMonitors()
         statusItem.button?.highlight(false)
+        popover = nil
+    }
+
+    private func monitorPopoverEvents(_ panel: NSPopover, button: NSStatusBarButton) {
+        removePopoverEventMonitors()
+        insideClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) {
+            [weak self, weak panel, weak button] event in
+            guard let self, let panel, panel === popover, panel.isShown else { return event }
+            let panelWindow = panel.contentViewController?.view.window
+            if event.type == .keyDown {
+                if event.keyCode == 53, event.window === panelWindow {
+                    closePopover()
+                    return nil
+                }
+            } else if event.window !== panelWindow && event.window?.parent !== panelWindow && event.window !== button?.window {
+                closePopover()
+            }
+            return event
+        }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
+            [weak self, weak panel] _ in
+            Task { @MainActor in
+                guard let self, let panel, panel === self.popover else { return }
+                self.closePopover()
+            }
+        }
+    }
+
+    private func removePopoverEventMonitors() {
+        if let insideClickMonitor { NSEvent.removeMonitor(insideClickMonitor) }
+        if let outsideClickMonitor { NSEvent.removeMonitor(outsideClickMonitor) }
+        insideClickMonitor = nil
+        outsideClickMonitor = nil
     }
 
     private func showContextMenu(from button: NSStatusBarButton) {
-        popover?.performClose(nil)
+        closePopover()
 
         let menu = NSMenu()
         let monitor = NSMenuItem(title: "打开监控窗口", action: #selector(showMonitor), keyEquivalent: "")
@@ -126,7 +182,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
     @objc private func showMonitor() { showWindow("monitor") }
 
     private func showWindow(_ id: String) {
-        popover?.performClose(nil)
+        closePopover()
         openWindow(id)
         NSApp.activate()
     }

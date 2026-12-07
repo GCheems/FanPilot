@@ -8,6 +8,7 @@ final class FanService: @unchecked Sendable {
     private let hardware: any FanHardware
     private let journal: any FanRecoveryJournal
     private let consoleUser: @Sendable () -> uid_t?
+    private let uptime: @Sendable () -> TimeInterval
     private let logger = Logger(subsystem: "com.fanpilot.local", category: "fan")
     private var clock: DispatchSourceTimer?
     private var ownership: FanOwnership?
@@ -23,24 +24,35 @@ final class FanService: @unchecked Sendable {
     private var powerReady = false
     private var journalReady = false
     private var sleeping = false
-    private var verificationDeadline: TimeInterval?
-    private var missedDeadline = false
+    private struct TargetVerification {
+        let deadline: TimeInterval
+        let initialRPM: Double
+
+        func canRaiseTarget(from goal: Double, to requested: Double, actual: Double) -> Bool {
+            requested > goal && actual >= initialRPM + 100 && abs(actual - goal) < abs(initialRPM - goal)
+        }
+    }
+
+    private var verification: TargetVerification?
     private var probeDeadline: TimeInterval?
     private var probeTarget: Double?
     private var releaseAttempts = 0
 
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private var now: TimeInterval { uptime() }
+    private var armedMessage: String { "正在监测，达到\(profile.name)曲线条件时升速" }
 
     init(
         hardware: any FanHardware = Hardware(), journal: any FanRecoveryJournal = RecoveryJournal(),
-        consoleUser: @escaping @Sendable () -> uid_t? = { FanService.consoleUID }
+        consoleUser: @escaping @Sendable () -> uid_t? = { FanService.consoleUID },
+        uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.hardware = hardware
         self.journal = journal
         self.consoleUser = consoleUser
+        self.uptime = uptime
     }
 
-    func start(powerReady: Bool) {
+    func start(powerReady: Bool, automaticallyTick: Bool = true) {
         queue.sync {
             self.powerReady = powerReady
             guard hardware.identity.verified else {
@@ -49,22 +61,22 @@ final class FanService: @unchecked Sendable {
                 return
             }
             do {
-                try journal.prepare()
-                ownership = try journal.load()
-                journalReady = true
+                try loadJournal()
                 if ownership != nil { try release() }
             } catch {
-                phase = .recovery
-                message = "无法核对上次控制状态：\(error.localizedDescription)"
+                reportRecoveryError(error)
             }
 
+            guard automaticallyTick else { return }
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline: .now() + 1, repeating: .seconds(2), leeway: .milliseconds(100))
-            timer.setEventHandler { [weak self] in self?.tick() }
+            timer.setEventHandler { [weak self] in self?.tickOnQueue() }
             clock = timer
             timer.resume()
         }
     }
+
+    func tick() { queue.sync { tickOnQueue() } }
 
     func powerChanged(waking: Bool) {
         queue.sync {
@@ -89,10 +101,19 @@ final class FanService: @unchecked Sendable {
     }
 
     func handle(_ raw: String, profile rawProfile: String, client: UUID, uid: uid_t) -> HelperStatus {
-        queue.sync {
+        let receivedAt = ProcessInfo.processInfo.systemUptime
+        return queue.sync {
             guard uid != 0, uid == consoleUser(),
                   let command = HelperCommand(rawValue: raw) else {
                 return HelperStatus(.blocked, "当前会话未获得控制权限")
+            }
+            let startedAt = ProcessInfo.processInfo.systemUptime
+            defer {
+                let queued = startedAt - receivedAt
+                let executed = ProcessInfo.processInfo.systemUptime - startedAt
+                if queued >= 1 || executed >= 1 {
+                    logger.notice("Request \(command.rawValue, privacy: .public) took \(queued, privacy: .public)s queued and \(executed, privacy: .public)s executing.")
+                }
             }
             if let owner, owner != client {
                 return HelperStatus(.blocked, "另一个 FanPilot 会话正在控制风扇")
@@ -102,11 +123,24 @@ final class FanService: @unchecked Sendable {
             case .status:
                 return status()
             case .stop:
-                if phase == .recovery && ownership != nil { hardware.reopen() }
+                if phase == .recovery {
+                    hardware.reopen()
+                    if !journalReady {
+                        do { try loadJournal(allowQuarantine: true) }
+                        catch {
+                            reportRecoveryError(error)
+                            return status()
+                        }
+                    }
+                }
                 if ownership != nil || owner == client { stop() }
-                guard phase != .recovery else { return status() }
+                guard phase != .recovery || ownership == nil else { return status() }
                 guard FanReading.isAutomaticMode(hardware.fanMode()) else {
                     return HelperStatus(.recovery, "尚未确认系统自动。若有其他风扇工具在控制，请先用原工具切回系统自动。", verified: verified)
+                }
+                if phase == .recovery {
+                    phase = .automatic
+                    message = ""
                 }
                 return HelperStatus(.automatic, message, verified: verified, automaticConfirmed: true)
             case .probe, .start:
@@ -116,6 +150,23 @@ final class FanService: @unchecked Sendable {
                 return begin(command, profile: candidate, client: client, uid: uid)
             }
         }
+    }
+
+    private func loadJournal(allowQuarantine: Bool = false) throws {
+        try journal.prepare()
+        do {
+            ownership = try journal.load()
+        } catch RecoveryJournalError.corruptRecord
+            where allowQuarantine && FanReading.isAutomaticMode(hardware.fanMode()) {
+            try journal.quarantineCorruptRecord()
+            ownership = nil
+        }
+        journalReady = true
+    }
+
+    private func reportRecoveryError(_ error: any Error) {
+        phase = .recovery
+        message = "无法核对上次控制状态：\(error.localizedDescription)"
     }
 
     static var consoleUID: uid_t? {
@@ -143,7 +194,7 @@ final class FanService: @unchecked Sendable {
         if owner == client && command == .start && (phase == .armed || phase == .controlling) {
             self.profile = profile
             if phase == .armed {
-                message = "正在监测，达到\(profile.name)曲线条件时升速"
+                message = armedMessage
             }
             return status()
         }
@@ -172,7 +223,7 @@ final class FanService: @unchecked Sendable {
         policy = ControlPolicy(completeSampleAt: lastHeartbeat)
         if command == .start {
             phase = .armed
-            message = "正在监测，达到\(profile.name)曲线条件时升速"
+            message = armedMessage
             return status()
         }
         verified = false
@@ -188,7 +239,7 @@ final class FanService: @unchecked Sendable {
         return status()
     }
 
-    private func tick() {
+    private func tickOnQueue() {
         guard !sleeping else { return }
         if phase == .recovery, ownership != nil, releaseAttempts < 5 {
             releaseAttempts += 1
@@ -220,15 +271,12 @@ final class FanService: @unchecked Sendable {
             return
         }
         let adaptiveTemperature = sample.adaptiveTemperature
-        if let deadline = verificationDeadline, let goal = ownership?.lastTarget {
+        if let verification, let goal = ownership?.lastTarget {
             if abs(fan.actual - goal) <= max(180, goal * 0.10) {
-                verificationDeadline = nil
-                missedDeadline = false
-            } else if now >= deadline {
+                self.verification = nil
+            } else if now >= verification.deadline {
                 stop(message: "实测转速未跟随目标，已结束控制", phase: .blocked)
                 return
-            } else if (adaptiveTemperature ?? 0) < 97 {
-                missedDeadline = true
             }
         }
         if ownership == nil && !fan.isAutomaticMode {
@@ -260,7 +308,7 @@ final class FanService: @unchecked Sendable {
             }
             let client = owner
             let uid = ownerUID
-            stop(message: "正在监测，达到曲线条件时升速")
+            stop(message: armedMessage)
             if phase == .automatic {
                 owner = client
                 ownerUID = uid
@@ -268,7 +316,10 @@ final class FanService: @unchecked Sendable {
                 policy = ControlPolicy(completeSampleAt: sampledAt)
             }
         case .set(let rpm):
-            guard !missedDeadline || (adaptiveTemperature ?? 0) >= 97 else { return }
+            if let verification, (adaptiveTemperature ?? 0) < 97 {
+                guard let goal = ownership?.lastTarget,
+                      verification.canRaiseTarget(from: goal, to: rpm, actual: fan.actual) else { return }
+            }
             do {
                 try apply(rpm, fan: fan)
                 phase = .controlling
@@ -332,10 +383,11 @@ final class FanService: @unchecked Sendable {
         ownership = next
         let delta = abs(boundedRPM - fan.actual)
         let timeout = max(8.0, min(16.0, 6.0 + delta / 350.0))
-        if verificationDeadline == nil || boundedRPM == bounds.maximum {
-            verificationDeadline = max(verificationDeadline ?? 0, now + timeout)
-        }
-        missedDeadline = false
+        let previousDeadline = verification?.deadline
+        let deadline = boundedRPM == bounds.maximum
+            ? max(previousDeadline ?? 0, now + timeout)
+            : (previousDeadline ?? now + timeout)
+        verification = TargetVerification(deadline: deadline, initialRPM: fan.actual)
         logger.info("Verified target \(boundedRPM, privacy: .public) RPM.")
     }
 
@@ -344,11 +396,11 @@ final class FanService: @unchecked Sendable {
         ownerUID = nil
         probeTarget = nil
         probeDeadline = nil
-        verificationDeadline = nil
-        missedDeadline = false
+        verification = nil
         policy = ControlPolicy()
         temperatureWarning = nil
         if !retry { releaseAttempts = 0 }
+        guard journalReady else { return }
         do {
             try release()
             phase = requestedPhase

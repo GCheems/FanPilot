@@ -13,8 +13,8 @@ if [[ -z "$identity" || "$identity" == "-" ]]; then
     exit 1
 fi
 
-swift build -c release
-binaries="$(swift build -c release --show-bin-path)"
+./Packaging/swiftpm.sh build -c release
+binaries="$(./Packaging/swiftpm.sh build -c release --show-bin-path)"
 mkdir -p "$workspace/dist"
 staging="$(mktemp -d "$workspace/dist/.build-app.XXXXXXXX")"
 trap 'rm -rf "$staging"' EXIT
@@ -24,7 +24,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Library/LaunchDaemons" "$app/Conte
 install -m 755 "$binaries/FanPilot" "$binaries/FanPilotHelper" "$app/Contents/MacOS/"
 install -m 644 Packaging/Info.plist "$app/Contents/"
 install -m 644 Packaging/com.fanpilot.local.helper.plist "$app/Contents/Library/LaunchDaemons/"
-swift Packaging/draw-icon.swift "$staging/FanPilot.iconset"
+./Packaging/swiftpm.sh script Packaging/draw-icon.swift "$staging/FanPilot.iconset"
 /usr/bin/iconutil -c icns "$staging/FanPilot.iconset" -o "$app/Contents/Resources/FanPilot.icns"
 /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string FanPilot' "$app/Contents/Info.plist"
 

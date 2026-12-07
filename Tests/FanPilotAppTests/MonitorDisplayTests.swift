@@ -30,15 +30,16 @@ struct MonitorDisplayTests {
 
     @Test func plotKeepsPeaksRawHoverSamplesAndSeparateSegments() throws {
         let samples = [reading(at: 0, cpu: 60), reading(at: 4, cpu: 69), reading(at: 6, cpu: nil),
-                       reading(at: 8, cpu: 95), reading(at: 14, cpu: 80), reading(at: 22, cpu: 71)]
+                       reading(at: 8, cpu: 95), reading(at: 14, cpu: 80), reading(at: 22, cpu: 71),
+                       reading(at: 32, cpu: 70)]
         let plot = try #require(HistoryPlotData(history: samples, metric: .temperature, duration: 120))
 
-        #expect(plot.primary.map(\.segment) == [1, 1, 2, 2, 3])
+        #expect(plot.primary.map(\.segment) == [1, 1, 2, 2, 2, 3])
         #expect(plot.primary.map(\.value).max() == 95)
         #expect(plot.yDomain.contains(95))
         #expect(plot.nearestSample(to: Date(timeIntervalSinceReferenceDate: 7.5))?.cpu == 95)
         #expect(plot.nearestSample(to: Date(timeIntervalSinceReferenceDate: 6))?.cpu == nil)
-        #expect(plot.secondary.map(\.segment) == [4, 4, 4, 4, 4, 5])
+        #expect(plot.secondary.map(\.segment) == [4, 4, 4, 4, 4, 4, 5])
     }
 
     @Test func densePlotRetainsExtremaAndTheEndsOfEachSegment() throws {
@@ -60,6 +61,14 @@ struct MonitorDisplayTests {
         #expect(plot.primary.contains { $0.date == samples[449].date && $0.segment == 1 })
         #expect(plot.primary.contains { $0.date == samples[451].date && $0.segment == 2 })
         #expect(plot.nearestSample(to: samples[205].date)?.cpu == samples[205].cpu)
+    }
+
+    @Test func plotBreaksAcrossSleepEvenWithinTheTimeThreshold() throws {
+        let samples = [reading(at: 0, cpu: 60), reading(at: 4, cpu: 64), reading(at: 8, cpu: 62)]
+        let plot = try #require(HistoryPlotData(history: samples, metric: .temperature, duration: 120,
+                                               historyBreaks: [samples[1].date]))
+        #expect(plot.primary.map(\.segment) == [1, 2, 2])
+        #expect(plot.secondary.map(\.segment) == [3, 4, 4])
     }
 
     private func fan(_ rpm: Double, minimum: Double? = 1000, maximum: Double? = 4900) -> FanReading {

@@ -208,7 +208,10 @@ struct HistoryView: View {
             if previous?.window != current?.window || previous?.metric != current?.metric || current == nil {
                 hoveredDate = nil
             }
-            plot = current.flatMap { HistoryPlotData(history: model.history, metric: $0.metric, duration: $0.window.rawValue) }
+            plot = current.flatMap {
+                HistoryPlotData(history: model.history, metric: $0.metric, duration: $0.window.rawValue,
+                                historyBreaks: model.historyBreaks)
+            }
         }
     }
 
@@ -258,12 +261,16 @@ struct HistoryView: View {
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(metric.colors[0])
                         .monospacedDigit()
+                } else if sample.cpuSensors.isPartial {
+                    Text("CPU 缺读").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 if let gpu = sample.gpu {
                     Text("GPU \(gpu.formatted(.number.precision(.fractionLength(1))))°")
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .foregroundStyle(metric.colors[1])
                         .monospacedDigit()
+                } else if sample.gpuSensors.isPartial {
+                    Text("GPU 缺读").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
             } else {
                 if let actual = sample.fan?.actual {

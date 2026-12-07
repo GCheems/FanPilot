@@ -96,17 +96,18 @@ struct ClearGlassButtonStyle: ButtonStyle {
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
 
     func makeBody(configuration: Configuration) -> some View {
         let glass: Glass = {
             if let tint {
-                return .clear.tint(tint.opacity(prominent ? 0.22 : 0.12)).interactive()
+                return .clear.tint(tint.opacity(prominent ? 0.22 : 0.12))
             }
             if prominent {
-                return .clear.tint(Color.accentColor.opacity(0.20)).interactive()
+                return .clear.tint(Color.accentColor.opacity(0.20))
             }
-            return .clear.interactive()
+            return .clear
         }()
 
         let pressed = configuration.isPressed
@@ -116,12 +117,12 @@ struct ClearGlassButtonStyle: ButtonStyle {
             .padding(.vertical, isCircular ? 0 : 7)
             .contentShape(Capsule())
             .background {
-                if isHovering && isEnabled {
+                if isEnabled && (isHovering || (reduceMotion && pressed)) {
                     Capsule()
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04))
+                        .fill(Color.primary.opacity(reduceMotion && pressed ? 0.12 : (colorScheme == .dark ? 0.06 : 0.04)))
                 }
             }
-            .glassEffect(glass, in: .capsule)
+            .glassEffect(reduceMotion ? glass : glass.interactive(), in: .capsule)
             .overlay {
                 Capsule()
                     .strokeBorder(
@@ -136,10 +137,10 @@ struct ClearGlassButtonStyle: ButtonStyle {
                     )
                     .allowsHitTesting(false)
             }
-            .scaleEffect(pressed ? 0.955 : (isHovering && isEnabled ? 1.015 : 1.0))
+            .scaleEffect(reduceMotion ? 1 : (pressed ? 0.955 : (isHovering && isEnabled ? 1.015 : 1.0)))
             .opacity(isEnabled ? 1.0 : 0.45)
-            .animation(.spring(response: 0.24, dampingFraction: 0.72), value: pressed)
-            .animation(.easeOut(duration: 0.16), value: isHovering)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.72), value: pressed)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: isHovering)
             .onHover { hovering in
                 isHovering = hovering
             }

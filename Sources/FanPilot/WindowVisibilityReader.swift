@@ -16,7 +16,7 @@ struct WindowVisibilityReader: NSViewRepresentable {
 
     final class Reporter: NSView {
         var onChange: (@MainActor (Bool) -> Void)?
-        private var lastVisibility = false
+        private var lastVisibility: Bool?
 
         deinit { NotificationCenter.default.removeObserver(self) }
 

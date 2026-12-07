@@ -15,9 +15,12 @@ struct MonitorView: View {
 
     @State private var showCurvePreview = false
     @State private var monitorID = UUID()
-    @State private var monitorVisible = false
+    @State private var monitorVisible: Bool?
+    @State private var hiddenSample: Telemetry?
+    @State private var hiddenModeText: String?
 
-    private var displayedSample: Telemetry? { monitorVisible ? model.sample : nil }
+    private var displayedSample: Telemetry? { monitorVisible == false ? hiddenSample : model.sample }
+    private var unavailableText: String { displayedSample == nil ? "等待读数" : "不可用" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -28,7 +31,7 @@ struct MonitorView: View {
                 model: model,
                 curveStartTemperature: model.profile.startTemperature,
                 expandable: !isPopover,
-                isVisible: monitorVisible
+                isVisible: monitorVisible == true
             )
             .padding(16)
             .pilotCard(cornerRadius: 22)
@@ -47,16 +50,19 @@ struct MonitorView: View {
             alignment: .top
         )
         .background {
-            WindowVisibilityReader { visible in
-                monitorVisible = visible
-                model.setMonitorVisible(visible, id: monitorID)
-            }
+            WindowVisibilityReader(onChange: updateVisibility)
         }
         .onAppear { model.refreshApproval() }
-        .onDisappear {
-            monitorVisible = false
-            model.setMonitorVisible(false, id: monitorID)
+        .onDisappear { updateVisibility(false) }
+    }
+
+    private func updateVisibility(_ visible: Bool) {
+        if !visible && monitorVisible != false {
+            hiddenSample = model.sample
+            hiddenModeText = model.sample == nil ? nil : model.modeText
         }
+        monitorVisible = visible
+        model.setMonitorVisible(visible, id: monitorID)
     }
 
     private var header: some View {
@@ -66,7 +72,7 @@ struct MonitorView: View {
                     Circle()
                         .fill(Color.primary.opacity(0.07))
                         .frame(width: 28, height: 28)
-                    FanRotorIcon(tier: monitorVisible && !reduceMotion ? model.fanSpeedTier : nil,
+                    FanRotorIcon(tier: monitorVisible == true && !reduceMotion ? model.fanSpeedTier : nil,
                                  emphasized: model.isAdaptiveActive)
                         .frame(width: 20, height: 20)
                         .accessibilityHidden(true)
@@ -87,7 +93,9 @@ struct MonitorView: View {
             GlassEffectContainer(spacing: 8) {
                 HStack(spacing: 8) {
                     StatusCapsule(
-                        text: monitorVisible ? model.modeText : "风扇状态不可用",
+                        text: model.destructiveState || monitorVisible != false
+                            ? (displayedSample == nil && model.status.phase == .automatic ? "等待读取风扇状态" : model.modeText)
+                            : (hiddenModeText ?? "等待读取风扇状态"),
                         tint: statusTint
                     )
 
@@ -140,7 +148,7 @@ struct MonitorView: View {
         let partialSummary = partialReadings.isEmpty ? nil : "读数不完整 · " + partialReadings.joined(separator: " · ")
         let tempRatio = cpu.map { clampRatio(($0 - 35) / 65) } ?? 0
         let band = cpu.map(TemperatureBand.init(celsius:))
-        let usage = monitorVisible ? model.cpuUsagePercent.map { (Double($0) / 100).formatted(.percent) } : nil
+        let usage = monitorVisible == true ? model.cpuUsagePercent.map { (Double($0) / 100).formatted(.percent) } : nil
         let numberColor = band.map(PilotTheme.cpuTemperatureColor) ?? .primary
 
         return VStack(alignment: .leading, spacing: 12) {
@@ -180,7 +188,7 @@ struct MonitorView: View {
                     }
                 }
             } else {
-                Text("不可用")
+                Text(unavailableText)
                     .font(.system(size: 18, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .frame(height: 37, alignment: .leading)
@@ -203,7 +211,7 @@ struct MonitorView: View {
                         .monospacedDigit()
                         .foregroundStyle(PilotTheme.temperatureColor(gpu))
                 } else {
-                    Text("不可用")
+                    Text(unavailableText)
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                 }
@@ -263,7 +271,7 @@ struct MonitorView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Text("不可用")
+                Text(unavailableText)
                     .font(.system(size: 18, weight: .medium, design: .rounded))
                     .foregroundStyle(.secondary)
                     .frame(height: 37, alignment: .leading)
@@ -286,7 +294,7 @@ struct MonitorView: View {
                         .monospacedDigit()
                         .foregroundStyle(model.status.phase == .probing ? PilotTheme.warningAmber : .primary)
                 } else {
-                    Text("不可用")
+                    Text(unavailableText)
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                 }
@@ -306,7 +314,7 @@ struct MonitorView: View {
         } else {
             adaptiveSelected ? .adaptive : .automatic
         }
-        let controlsLocked = !monitorVisible || model.busy || model.calibration.stage == .running || model.destructiveState
+        let controlsLocked = monitorVisible != true || model.busy || model.calibration.stage == .running || model.destructiveState
 
         return VStack(alignment: .leading, spacing: 12) {
             // Draggable Ultra-Clear Liquid Glass Mode Slider
@@ -374,10 +382,10 @@ struct MonitorView: View {
                         }
                     }
                 }
-                .disabled(controlsLocked)
+                .disabled(controlsLocked || model.status.phase == .probing)
 
                 Button {
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80)) {
                         showCurvePreview.toggle()
                     }
                 } label: {

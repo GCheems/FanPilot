@@ -9,7 +9,7 @@ import Testing
 struct PilotModelTests {
     @Test func launchEnablesVerifiedAdaptiveControlOnlyOnce() async {
         let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed), HelperStatus(.automatic)])
-        let model = PilotModel(helper: helper, daemon: RegistrationStub(), detectController: { false })
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
 
         await model.activateAdaptiveAtLaunchIfReady()
         #expect(helper.commands.isEmpty)
@@ -28,7 +28,7 @@ struct PilotModelTests {
         let helper = HelperStub([HelperStatus(.automatic), HelperStatus(.automatic), HelperStatus(.probing),
                                  HelperStatus(.automatic, verified: true), HelperStatus(.armed)])
         let daemon = RegistrationStub(status: .requiresApproval)
-        let model = PilotModel(helper: helper, daemon: daemon, detectController: { false })
+        let model = makeModel(helper: helper, daemon: daemon)
 
         await model.processSample(reading(cpu: 72), now: 0)
         await model.activateAdaptiveAtLaunchIfReady()
@@ -48,8 +48,53 @@ struct PilotModelTests {
         #expect(model.status.phase == .armed)
     }
 
+    @Test func failedStatusAtLaunchNeverSendsProbeAndCanRetry() async {
+        let helper = HelperStub([nil, HelperStatus(.automatic, verified: true), HelperStatus(.armed)])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(), now: 0)
+        await model.activateAdaptiveAtLaunchIfReady(now: 0)
+        #expect(helper.commands == [.status])
+        #expect(model.status.phase == .automatic)
+        #expect(!model.destructiveState)
+        #expect(!model.activeMessage.isEmpty)
+
+        await model.activateAdaptiveAtLaunchIfReady(now: 4)
+        #expect(helper.commands == [.status])
+        await model.activateAdaptiveAtLaunchIfReady(now: 6)
+        #expect(helper.commands == [.status, .status, .start])
+        #expect(model.status.phase == .armed)
+    }
+
+    @Test func existingControlStillRequiresRecoveryAfterConnectionLoss() async {
+        let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed), nil])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+        await model.enableAdaptive()
+        #expect(helper.commands == [.status, .start, .status])
+        #expect(model.destructiveState)
+    }
+
+    @Test func externalControllerPreventsControlRequests() async {
+        let helper = HelperStub([])
+        let model = makeModel(helper: helper, daemon: RegistrationStub(), detectController: { true })
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+        #expect(helper.commands.isEmpty)
+        #expect(model.activeMessage.contains("其他正在运行的风扇工具"))
+    }
+
+    @Test func partialCPUReadingKeepsTheMenuTemperatureWithoutTurningItIntoControlInput() async {
+        let model = makeModel(helper: HelperStub([]), daemon: RegistrationStub())
+        await model.processSample(reading(cpu: 82, cpuKeys: 11), now: 0)
+        let label = MenuBarStatusLabel(model: model)
+        #expect(label.temperature == "≈82°")
+        #expect(label.summary.contains("部分传感器缺读"))
+        #expect(model.sample?.controlTemperature == nil)
+    }
+
     @Test func menuBarChangesColorWhenTemperatureRoundsToTheSameNumber() async {
-        let model = PilotModel(helper: HelperStub([]), daemon: RegistrationStub())
+        let model = makeModel(helper: HelperStub([]), daemon: RegistrationStub())
         let previousDisplay = model.menuBarDisplay
         model.menuBarDisplay = .temperatureAndRPM
         defer { model.menuBarDisplay = previousDisplay }
@@ -75,7 +120,7 @@ struct PilotModelTests {
     @Test func pollingStaysFastForEachVisibleSurfaceAndForHiddenControl() async {
         let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed),
                                  HelperStatus(.automatic, automaticConfirmed: true)])
-        let model = PilotModel(helper: helper, daemon: RegistrationStub(), detectController: { false })
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
         let window = UUID()
         let popover = UUID()
 
@@ -105,7 +150,7 @@ struct PilotModelTests {
         let stopped = HelperStatus(.blocked, "GPU 温度读数持续不完整，风扇已交还 macOS")
         let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed),
                                  warning, warning, HelperStatus(.controlling), warning, stopped])
-        let model = PilotModel(helper: helper, daemon: RegistrationStub(), detectController: { false })
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
         await model.processSample(reading(), now: 0)
         await model.enableAdaptive()
 
@@ -133,7 +178,7 @@ struct PilotModelTests {
     func removingAuthorizationRequiresAnAffirmativeHardwareReadback(reply: HelperStatus?) async {
         let helper = HelperStub([reply])
         let daemon = RegistrationStub()
-        let model = PilotModel(helper: helper, daemon: daemon)
+        let model = makeModel(helper: helper, daemon: daemon)
 
         await model.unregisterHelper()
 
@@ -145,7 +190,7 @@ struct PilotModelTests {
     @Test func removingAuthorizationSucceedsAfterConfirmedAutomaticMode() async {
         let helper = HelperStub([HelperStatus(.automatic, automaticConfirmed: true)])
         let daemon = RegistrationStub()
-        let model = PilotModel(helper: helper, daemon: daemon)
+        let model = makeModel(helper: helper, daemon: daemon)
 
         await model.unregisterHelper()
 
@@ -157,7 +202,7 @@ struct PilotModelTests {
     @Test func recoveryCanBeRetriedFromAnInactiveLocalSession() async {
         let helper = HelperStub([nil, HelperStatus(.automatic, automaticConfirmed: true)])
         let daemon = RegistrationStub()
-        let model = PilotModel(helper: helper, daemon: daemon)
+        let model = makeModel(helper: helper, daemon: daemon)
         await model.unregisterHelper()
         #expect(model.destructiveState)
 
@@ -184,7 +229,7 @@ struct PilotModelTests {
         }
         let helper = HelperStub([HelperStatus(.automatic, verified: true), armed]
             + Array(repeating: armed, count: 179) + finalReplies)
-        let model = PilotModel(helper: helper, daemon: RegistrationStub(), detectController: { false })
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
         let session = model.calibration
         let idle = reading()
         let start: TimeInterval = 410
@@ -217,10 +262,70 @@ struct PilotModelTests {
         #expect(session.results.map(\.mode) == [.system])
     }
 
-    private func reading(cpu: Double = 52) -> Telemetry {
-        Telemetry(date: .now, cpuSensors: .init(hottest: cpu, available: 12, total: 12),
+    @Test(arguments: [true, false])
+    func recommendationPersistsOnlyAfterAdaptiveControlAcceptsIt(accepted: Bool) async throws {
+        let domain = "FanPilotTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let helper = HelperStub([HelperStatus(.automatic), HelperStatus(.probing),
+                                 HelperStatus(.automatic, verified: true), HelperStatus(accepted ? .armed : .blocked)])
+        let model = PilotModel(helper: helper, daemon: RegistrationStub(), detectController: { false }, defaults: defaults)
+        let session = model.calibration
+        let idle = reading()
+        for (start, telemetry) in [(0.0, reading(cpu: 88, speed: 1000)),
+                                   (430, reading(cpu: 80, speed: 1940)),
+                                   (860, reading(cpu: 83, speed: 1670))] {
+            session.observeCooldown(idle, now: start - 30)
+            try #require(session.begin(idle, now: start))
+            let phase: ControlPhase = session.mode == .system ? .automatic : .armed
+            for offset in stride(from: 2.0, through: 360, by: 2) {
+                _ = session.sample(telemetry, now: start + offset, controlPhase: phase)
+            }
+            session.throughput = 100
+            session.recordThroughput()
+        }
+        try #require(session.recommendation?.mode == .quieter)
+        await model.processSample(idle, now: 1300)
+        await model.applyRecommendation()
+        #expect(helper.commands == [.status, .probe])
+        #expect(helper.profiles.last == .quieter)
+        #expect(defaults.string(forKey: "selectedProfile") == nil)
+        #expect(model.profile == .balanced)
+
+        await model.processSample(idle, now: 1302)
+        #expect(helper.commands == [.status, .probe, .status, .start])
+        #expect(helper.profiles.last == .quieter)
+        #expect(model.profile == (accepted ? .quieter : .balanced))
+        #expect(model.recommendedProfile == (accepted ? .quieter : nil))
+        #expect(defaults.string(forKey: "selectedProfile") == (accepted ? Profile.quieter.rawValue : nil))
+        #expect(defaults.string(forKey: "recommendedProfile") == (accepted ? Profile.quieter.rawValue : nil))
+    }
+
+    @Test func rejectedProfileChangeDoesNotReplaceTheSavedChoice() async throws {
+        let domain = "FanPilotTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed), HelperStatus(.blocked)])
+        let model = PilotModel(helper: helper, daemon: RegistrationStub(), detectController: { false }, defaults: defaults)
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+        await model.selectProfile(.cooler)
+        #expect(helper.commands == [.status, .start, .start])
+        #expect(helper.profiles.last == .cooler)
+        #expect(model.profile == .balanced)
+        #expect(defaults.string(forKey: "selectedProfile") == nil)
+    }
+
+    private func makeModel(helper: HelperStub, daemon: RegistrationStub,
+                           detectController: @escaping @MainActor () -> Bool = { false }) -> PilotModel {
+        PilotModel(helper: helper, daemon: daemon, detectController: detectController,
+                   defaults: UserDefaults(suiteName: "FanPilotTests.\(UUID().uuidString)")!)
+    }
+
+    private func reading(cpu: Double = 52, speed: Double = 1000, cpuKeys: Int = 12) -> Telemetry {
+        Telemetry(date: .now, cpuSensors: .init(hottest: cpu, available: cpuKeys, total: 12),
                   gpuSensors: .init(hottest: 49, available: 2, total: 2),
-                  fan: FanReading(actual: 1000, target: 1000, minimum: 1000, maximum: 4900, mode: 0),
+                  fan: FanReading(actual: speed, target: speed, minimum: 1000, maximum: 4900, mode: 0),
                   identity: HardwareIdentity(model: "Mac16,10", systemVersion: "27.2.1", verified: true),
                   thermalState: .nominal)
     }
@@ -230,11 +335,13 @@ struct PilotModelTests {
 private final class HelperStub: FanHelperClient {
     private var replies: [HelperStatus?]
     private(set) var commands: [HelperCommand] = []
+    private(set) var profiles: [Profile] = []
 
     init(_ replies: [HelperStatus?]) { self.replies = replies }
 
     func request(_ command: HelperCommand, profile: Profile) async -> HelperStatus? {
         commands.append(command)
+        profiles.append(profile)
         return replies.isEmpty ? nil : replies.removeFirst()
     }
 

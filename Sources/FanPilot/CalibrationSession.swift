@@ -176,10 +176,9 @@ final class CalibrationSession {
     }
 
     func cancel(_ reason: String? = nil) {
+        reset()
         stage = .cancelled
         error = reason
-        cooldownRemaining = nil
-        clearRound()
     }
 
     private func clearRound() {

@@ -49,6 +49,26 @@ struct FanRotorIcon: NSViewRepresentable {
             updateSymbol()
         }
 
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            updateBackingScale()
+        }
+
+        override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            updateBackingScale()
+        }
+
+        private func updateBackingScale() {
+            let scale = window?.backingScaleFactor ?? 1
+            guard blades.contentsScale != scale else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            blades.contentsScale = scale
+            updateSymbol()
+            CATransaction.commit()
+        }
+
         func update(tier: FanSpeedTier?, emphasized: Bool) {
             if currentEmphasis != emphasized {
                 currentEmphasis = emphasized
@@ -59,8 +79,15 @@ struct FanRotorIcon: NSViewRepresentable {
             currentTier = tier
             let transform = blades.presentation()?.transform ?? blades.transform
             let angle = atan2(transform.m12, transform.m11)
+            guard let tier else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                blades.transform = transform
+                blades.removeAnimation(forKey: Self.rotationKey)
+                CATransaction.commit()
+                return
+            }
             blades.removeAnimation(forKey: Self.rotationKey)
-            guard let tier else { return }
 
             let rotation = CABasicAnimation(keyPath: "transform.rotation.z")
             rotation.fromValue = angle

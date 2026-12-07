@@ -1,5 +1,6 @@
 import AppKit
 import FanPilotCore
+import OSLog
 import SwiftUI
 
 @main
@@ -32,6 +33,7 @@ struct FanPilotApp: App {
         .defaultPosition(.center)
         .defaultSize(width: 464, height: 590)
         .windowResizability(.contentMinSize)
+        .handlesExternalEvents(matching: ["fanpilot://show-monitor"])
 
         Window("FanPilot 校准", id: "calibration") {
             CalibrationView(model: delegate.model)
@@ -42,6 +44,7 @@ struct FanPilotApp: App {
         .defaultLaunchBehavior(.suppressed)
         .defaultSize(width: 620, height: 570)
         .windowResizability(.contentMinSize)
+        .handlesExternalEvents(matching: ["fanpilot://show-calibration"])
     }
 
 }
@@ -68,9 +71,24 @@ final class PilotDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         keyboardFocus.start()
         menuBar = MenuBarController(model: model, keyboardFocus: keyboardFocus) { [weak self] id in
-            self?.openWindow?(id: id)
+            self?.showWindow(id)
         }
         model.startMonitoring()
+    }
+
+    private func showWindow(_ id: String) {
+        if let openWindow {
+            openWindow(id: id)
+        } else {
+            // A scene can be opened by URL before any window has supplied its OpenWindowAction.
+            guard let url = URL(string: "fanpilot://show-\(id)") else { return }
+            NSWorkspace.shared.open([url], withApplicationAt: Bundle.main.bundleURL, configuration: .init()) { _, error in
+                if let error {
+                    Logger(subsystem: "com.fanpilot.local", category: "window")
+                        .error("Could not open a FanPilot window: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

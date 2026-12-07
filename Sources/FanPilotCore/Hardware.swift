@@ -1,5 +1,6 @@
 import CSMC
 import Foundation
+import IOKit
 
 public struct FanReading: Equatable, Sendable {
     public var actual: Double
@@ -190,7 +191,7 @@ public final class Hardware {
     private func open() -> Bool { openStatus() == 0 }
 
     private func float(_ key: String) -> Double? {
-        try? readFloat(key).get()
+        try? retryAfterConnectionLoss { readFloat(key) }.get()
     }
 
     private func readFloat(_ key: String) -> Result<Double, TemperatureSampler.Failure> {
@@ -203,9 +204,29 @@ public final class Hardware {
     }
 
     private func byte(_ key: String) -> UInt8? {
-        var value: UInt8 = 0
-        guard open(), FPSMCReadByte(connection, key, &value) == 0 else { return nil }
-        return value
+        try? retryAfterConnectionLoss {
+            let opened = openStatus()
+            guard opened == 0 else { return .failure(.open(opened)) }
+            var value: UInt8 = 0
+            let status = FPSMCReadByte(connection, key, &value)
+            return status == 0 ? .success(value) : .failure(.read(status))
+        }.get()
+    }
+
+    private func retryAfterConnectionLoss<Value>(
+        _ read: () -> Result<Value, TemperatureSampler.Failure>
+    ) -> Result<Value, TemperatureSampler.Failure> {
+        let result = read()
+        if case .failure(.read(let status)) = result {
+            switch status {
+            case MACH_SEND_INVALID_DEST, kIOReturnNotOpen, kIOReturnNoDevice, kIOReturnOffline, kIOReturnNotAttached:
+                reopen()
+                return read()
+            default:
+                break
+            }
+        }
+        return result
     }
 }
 
