@@ -176,18 +176,14 @@ struct MonitorView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
-                HStack(spacing: 4) {
-                    Text("使用率 \(usage ?? "—")")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .monospacedDigit()
-                    Image(systemName: "chevron.backward")
-                        .font(.system(size: 8, weight: .semibold))
-                }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2.5)
-                .background(Color.primary.opacity(0.065), in: Capsule())
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: true, vertical: false)
+                Text("使用率 \(usage ?? "—")")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .monospacedDigit()
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.065), in: Capsule())
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: true, vertical: false)
             }
 
             if let cpu {
