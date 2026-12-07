@@ -14,21 +14,25 @@ enum PilotTheme {
     }
 
     static func cpuTemperatureColor(_ band: TemperatureBand) -> Color {
+        cpuTemperatureAccent(band).map { Color(nsColor: $0) } ?? .primary
+    }
+
+    static func cpuTemperatureAccent(_ band: TemperatureBand) -> NSColor? {
         switch band {
-        case .normal: .primary
+        case .normal: nil
         case .warm: adaptiveColor(light: 0x84520B, dark: 0xFFC575)
         case .elevated: adaptiveColor(light: 0xA33F0F, dark: 0xFF9B60)
         case .high: adaptiveColor(light: 0xB42323, dark: 0xFF7875)
         }
     }
 
-    private static func adaptiveColor(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+    private static func adaptiveColor(light: UInt32, dark: UInt32) -> NSColor {
+        NSColor(name: nil) { appearance in
             let rgb = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
             return NSColor(srgbRed: Double((rgb >> 16) & 0xff) / 255,
                            green: Double((rgb >> 8) & 0xff) / 255,
                            blue: Double(rgb & 0xff) / 255, alpha: 1)
-        })
+        }
     }
 
     static func statusTint(phase: ControlPhase, fanMode: UInt8?) -> Color {
@@ -158,6 +162,7 @@ struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(KeyboardFocusVisibility.self) private var keyboardFocus: KeyboardFocusVisibility?
 
     @GestureState private var dragLocation: CGFloat?
     @State private var isHovering = false
@@ -247,10 +252,11 @@ struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
                         }
                         .buttonStyle(.plain)
                         .focusable(isEnabled && !isOptionDisabled(option))
+                        .focusEffectDisabled()
                         .disabled(isOptionDisabled(option))
                         .focused($focusedOption, equals: option)
                         .overlay {
-                            if focusedOption == option {
+                            if keyboardFocus?.isVisible == true && focusedOption == option {
                                 Capsule()
                                     .strokeBorder(Color.accentColor, lineWidth: 2)
                                     .padding(1)

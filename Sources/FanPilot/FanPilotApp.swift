@@ -16,13 +16,14 @@ struct FanPilotApp: App {
             let mode = sample.fan?.mode.map { String($0) } ?? "unavailable"
             print("\(sample.identity.model) macOS \(sample.identity.systemVersion) verified=\(sample.identity.verified)")
             print("CPU=\(cpu) °C GPU=\(gpu) °C fan=\(rpm) RPM mode=\(mode)")
+            print("Temperature keys: CPU=\(sample.cpuSensors.available)/\(sample.cpuSensors.total) GPU=\(sample.gpuSensors.available)/\(sample.gpuSensors.total)")
             exit(sample.fan == nil ? EX_UNAVAILABLE : EX_OK)
         }
     }
 
     var body: some Scene {
         Window("FanPilot", id: "monitor") {
-            MonitorView(model: delegate.model, isPopover: false)
+            MonitorWindowContent(delegate: delegate)
                 .containerBackground(.ultraThinMaterial, for: .window)
         }
         .windowStyle(.hiddenTitleBar)
@@ -31,13 +32,6 @@ struct FanPilotApp: App {
         .defaultPosition(.center)
         .defaultSize(width: 464, height: 590)
         .windowResizability(.contentMinSize)
-
-        MenuBarExtra {
-            MonitorView(model: delegate.model, isPopover: true)
-        } label: {
-            MenuBarStatusLabel(model: delegate.model)
-        }
-        .menuBarExtraStyle(.window)
 
         Window("FanPilot 校准", id: "calibration") {
             CalibrationView(model: delegate.model)
@@ -52,13 +46,37 @@ struct FanPilotApp: App {
 
 }
 
+private struct MonitorWindowContent: View {
+    @Environment(\.openWindow) private var openWindow
+    let delegate: PilotDelegate
+
+    var body: some View {
+        MonitorView(model: delegate.model)
+            .environment(delegate.keyboardFocus)
+            .onAppear { delegate.openWindow = openWindow }
+    }
+}
+
 @MainActor
 final class PilotDelegate: NSObject, NSApplicationDelegate {
     let model = PilotModel()
+    let keyboardFocus = KeyboardFocusVisibility()
+    var openWindow: OpenWindowAction?
+    private var menuBar: MenuBarController?
     private var quitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        keyboardFocus.start()
+        menuBar = MenuBarController(model: model, keyboardFocus: keyboardFocus) { [weak self] id in
+            self?.openWindow?(id: id)
+        }
         model.startMonitoring()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        keyboardFocus.stop()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

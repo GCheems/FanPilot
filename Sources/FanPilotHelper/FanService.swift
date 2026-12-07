@@ -17,6 +17,7 @@ final class FanService: @unchecked Sendable {
     private var lastHeartbeat: TimeInterval = 0
     private var phase: ControlPhase = .automatic
     private var message = ""
+    private var temperatureWarning: String?
     private var profile = Profile.balanced
     private var verified = false
     private var powerReady = false
@@ -127,7 +128,7 @@ final class FanService: @unchecked Sendable {
     private func status() -> HelperStatus {
         let automaticConfirmed = phase == .automatic && owner == nil && ownership == nil &&
             FanReading.isAutomaticMode(hardware.fanMode())
-        return HelperStatus(phase, message, verified: verified, rpm: ownership?.lastTarget,
+        return HelperStatus(phase, temperatureWarning ?? message, verified: verified, rpm: ownership?.lastTarget,
                             automaticConfirmed: automaticConfirmed)
     }
 
@@ -151,19 +152,24 @@ final class FanService: @unchecked Sendable {
             guard phase == .automatic else { return status() }
         }
         let sample = hardware.telemetry()
-        guard let fan = sample.fan, let target = fan.target, let raw = sample.controlTemperature,
-              hardware.verifyControlHardware(fan), fan.isAutomaticMode,
-              sample.thermalState == .nominal || sample.thermalState == .fair else {
-            return HelperStatus(.blocked, "需要有效传感器和系统自动风扇模式。请检查其他风扇工具。", verified: verified)
+        guard sample.thermalState == .nominal || sample.thermalState == .fair else {
+            return HelperStatus(.blocked, "系统热压力较高，请在冷却后重试。", verified: verified)
         }
-        if command == .probe && (raw > 65 || max(fan.actual, target) > 1600) {
+        guard let raw = sample.controlTemperature else {
+            let affected = incompleteTemperatureGroups(in: sample)
+            return HelperStatus(.blocked, "\(affected) 温度读数不完整，请在读数恢复后重试。", verified: verified)
+        }
+        guard let fan = sample.fan, fan.target != nil, hardware.verifyControlHardware(fan), fan.isAutomaticMode else {
+            return HelperStatus(.blocked, "需要有效的风扇读数和系统自动风扇模式。", verified: verified)
+        }
+        if command == .probe && !fan.canRunProbe(at: raw) {
             return HelperStatus(.blocked, "请停止重负载，待温度和转速回落后再自检", verified: verified)
         }
         self.profile = profile
         owner = client
         ownerUID = uid
         lastHeartbeat = now
-        policy = ControlPolicy()
+        policy = ControlPolicy(completeSampleAt: lastHeartbeat)
         if command == .start {
             phase = .armed
             message = "正在监测，达到\(profile.name)曲线条件时升速"
@@ -213,6 +219,7 @@ final class FanService: @unchecked Sendable {
             checkProbe(sample, fan: fan)
             return
         }
+        let adaptiveTemperature = sample.adaptiveTemperature
         if let deadline = verificationDeadline, let goal = ownership?.lastTarget {
             if abs(fan.actual - goal) <= max(180, goal * 0.10) {
                 verificationDeadline = nil
@@ -220,7 +227,7 @@ final class FanService: @unchecked Sendable {
             } else if now >= deadline {
                 stop(message: "实测转速未跟随目标，已结束控制", phase: .blocked)
                 return
-            } else if sample.controlTemperature.map({ $0 < 97 }) == true {
+            } else if (adaptiveTemperature ?? 0) < 97 {
                 missedDeadline = true
             }
         }
@@ -228,26 +235,40 @@ final class FanService: @unchecked Sendable {
             stop(message: "系统或其他工具正在控制风扇", phase: .blocked)
             return
         }
+        let affectedSensors = incompleteTemperatureGroups(in: sample)
+        let isIncomplete = !affectedSensors.isEmpty
+        if isIncomplete {
+            let detail = adaptiveTemperature != nil ? "温度读数不完整" : "温度读数不足"
+            let protection = ownership == nil ? "等待读数恢复" : "暂缓降速"
+            temperatureWarning = "\(affectedSensors) \(detail)，\(protection)"
+        } else {
+            temperatureWarning = nil
+        }
+        let sampledAt = now
         let action = policy.evaluate(
-            raw: sample.controlTemperature, pressure: sample.thermalState, now: now,
+            raw: adaptiveTemperature, isPartial: isIncomplete, pressure: sample.thermalState, now: sampledAt,
             profile: profile, bounds: bounds, systemRPM: max(fan.actual, target), commanded: ownership?.lastTarget
         )
         switch action {
         case .hold:
             break
         case .release:
-            let sensorsInvalid = sample.controlTemperature == nil
+            if isIncomplete {
+                logger.notice("Adaptive control ended due to incomplete \(affectedSensors, privacy: .public) temperatures.")
+                stop(message: "\(affectedSensors) 温度读数持续不完整，风扇已交还 macOS", phase: .blocked)
+                return
+            }
             let client = owner
             let uid = ownerUID
-            stop(message: sensorsInvalid ? "传感器不可用，已结束控制" : "正在监测，达到曲线条件时升速",
-                 phase: sensorsInvalid ? .blocked : .automatic)
-            if !sensorsInvalid && phase == .automatic {
+            stop(message: "正在监测，达到曲线条件时升速")
+            if phase == .automatic {
                 owner = client
                 ownerUID = uid
                 phase = .armed
+                policy = ControlPolicy(completeSampleAt: sampledAt)
             }
         case .set(let rpm):
-            guard !missedDeadline || (sample.controlTemperature ?? 0) >= 97 else { return }
+            guard !missedDeadline || (adaptiveTemperature ?? 0) >= 97 else { return }
             do {
                 try apply(rpm, fan: fan)
                 phase = .controlling
@@ -258,9 +279,17 @@ final class FanService: @unchecked Sendable {
         }
     }
 
+    private func incompleteTemperatureGroups(in sample: Telemetry) -> String {
+        let groups: [String?] = [sample.cpu == nil ? "CPU" : nil, sample.gpu == nil ? "GPU" : nil]
+        return groups.compactMap { $0 }.joined(separator: " 和 ")
+    }
+
     private func checkProbe(_ sample: Telemetry, fan: FanReading) {
-        guard let goal = probeTarget, let deadline = probeDeadline,
-              let temperature = sample.controlTemperature, temperature <= 70 else {
+        guard let temperature = sample.controlTemperature else {
+            stop(message: "\(incompleteTemperatureGroups(in: sample)) 温度读数不完整，自检已停止", phase: .blocked)
+            return
+        }
+        guard let goal = probeTarget, let deadline = probeDeadline, temperature <= 70 else {
             stop(message: "自检已停止，请等待机器冷却", phase: .blocked)
             return
         }
@@ -318,6 +347,7 @@ final class FanService: @unchecked Sendable {
         verificationDeadline = nil
         missedDeadline = false
         policy = ControlPolicy()
+        temperatureWarning = nil
         if !retry { releaseAttempts = 0 }
         do {
             try release()

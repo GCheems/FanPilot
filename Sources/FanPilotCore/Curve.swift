@@ -60,35 +60,52 @@ public enum FanAction: Equatable, Sendable {
 public struct ControlPolicy: Sendable {
     private var smoothed: Double?
     private var lastTick: TimeInterval?
-    private var validAt: TimeInterval?
+    private var lastCompleteAt: TimeInterval?
+    private var lastUsableAt: TimeInterval?
     private var risingSince: TimeInterval?
     private var fallingSince: TimeInterval?
 
-    public init() {}
+    public init(completeSampleAt: TimeInterval? = nil) {
+        lastCompleteAt = completeSampleAt
+        lastUsableAt = completeSampleAt
+    }
 
     public mutating func evaluate(
-        raw: Double?, pressure: ProcessInfo.ThermalState, now: TimeInterval,
+        raw: Double?, isPartial: Bool = false, pressure: ProcessInfo.ThermalState, now: TimeInterval,
         profile: Profile, bounds: RPMBounds, systemRPM: Double, commanded: Double?
     ) -> FanAction {
         guard pressure == .nominal || pressure == .fair else { return .release }
-        guard let raw, raw.isFinite, (0...125).contains(raw) else {
-            if let validAt, now - validAt <= 5 { return .hold }
-            return .release
+        let valid = raw.flatMap { $0.isFinite && $0 > 0 && $0 <= 125 ? $0 : nil }
+        if valid == nil || isPartial {
+            risingSince = nil
+            fallingSince = nil
+            // A single missing key is tolerated briefly while both chips still have fresh readings.
+            guard let lastCompleteAt, now - lastCompleteAt <= 15 else { return .release }
         }
+        guard let raw = valid else {
+            guard let lastUsableAt, now - lastUsableAt <= 5 else { return .release }
+            return .hold
+        }
+        if !isPartial { lastCompleteAt = now }
+        lastUsableAt = now
+
         let elapsed = lastTick.map { min(3, max(0, now - $0)) } ?? 2
         lastTick = now
-        validAt = now
-        let previous = smoothed ?? raw
-        let filtered = previous + (raw - previous) * (1 - exp(-elapsed / 8))
-        smoothed = filtered
+        if !isPartial {
+            let previous = smoothed ?? raw
+            smoothed = previous + (raw - previous) * (1 - exp(-elapsed / 8))
+        } else if commanded == nil {
+            return .hold
+        }
         if raw >= 97 {
             fallingSince = nil
             return commanded == bounds.maximum ? .hold : .set(bounds.maximum)
         }
 
-        let requested = profile.rpm(at: filtered).map(bounds.clamp)
+        let requested = profile.rpm(at: isPartial ? raw : (smoothed ?? raw)).map(bounds.clamp)
         if let commanded {
-            return adjust(commanded: commanded, requested: requested, now: now, elapsed: elapsed)
+            return adjust(commanded: commanded, requested: requested, now: now, elapsed: elapsed,
+                          allowsDecrease: !isPartial)
         }
         guard let requested, requested >= max(1400, systemRPM + 100) else {
             risingSince = nil
@@ -101,12 +118,13 @@ public struct ControlPolicy: Sendable {
     }
 
     private mutating func adjust(
-        commanded: Double, requested: Double?, now: TimeInterval, elapsed: TimeInterval
+        commanded: Double, requested: Double?, now: TimeInterval, elapsed: TimeInterval, allowsDecrease: Bool
     ) -> FanAction {
         if let requested, requested >= commanded + 100 {
             fallingSince = nil
             return .set(min(requested, commanded + elapsed * 300).rounded())
         }
+        guard allowsDecrease else { return .hold }
         if let requested, requested > commanded - 100, requested >= 1400 {
             fallingSince = nil
             return .hold

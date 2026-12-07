@@ -11,6 +11,11 @@ public struct FanReading: Equatable, Sendable {
     public var isAutomaticMode: Bool { Self.isAutomaticMode(mode) }
 
     public static func isAutomaticMode(_ mode: UInt8?) -> Bool { mode == 0 || mode == 3 }
+
+    public func canRunProbe(at temperature: Double) -> Bool {
+        guard let target else { return false }
+        return temperature <= 65 && max(actual, target) <= 1600
+    }
 }
 
 public struct RPMBounds: Equatable, Sendable {
@@ -29,14 +34,28 @@ public struct RPMBounds: Equatable, Sendable {
 
 public struct Telemetry: Equatable, Sendable {
     public let date: Date
-    public let cpu: Double?
-    public let gpu: Double?
+    public let cpuSensors: TemperatureReading
+    public let gpuSensors: TemperatureReading
     public let fan: FanReading?
     public let identity: HardwareIdentity
     public let thermalState: ProcessInfo.ThermalState
 
+    public var cpu: Double? { cpuSensors.complete }
+    public var gpu: Double? { gpuSensors.complete }
+    public var highestObservedTemperature: Double? {
+        [cpuSensors.hottest, gpuSensors.hottest].compactMap { $0 }.max()
+    }
+
     public var controlTemperature: Double? {
         guard let cpu, let gpu else { return nil }
+        return max(cpu, gpu)
+    }
+
+    public var adaptiveTemperature: Double? {
+        guard let cpu = cpuSensors.hottest, let gpu = gpuSensors.hottest,
+              cpuSensors.total - cpuSensors.available + gpuSensors.total - gpuSensors.available <= 1 else {
+            return nil
+        }
         return max(cpu, gpu)
     }
 }
@@ -90,9 +109,7 @@ public struct SMCError: Error, CustomStringConvertible {
 public final class Hardware {
     public let identity = HardwareIdentity.current
     private var connection: FPSMCConnection = 0
-    private static let cpuKeys = ["Tp01", "Tp05", "Tp09", "Tp0D", "Tp0V", "Tp0Y", "Tp0b", "Tp0e",
-                                  "Te05", "Te0S", "Te09", "Te0H"]
-    private static let gpuKeys = ["Tg0G", "Tg0H"]
+    private let temperatureSampler = TemperatureSampler()
 
     public init() {}
     deinit { FPSMCClose(connection) }
@@ -103,11 +120,17 @@ public final class Hardware {
     }
 
     public func telemetry() -> Telemetry {
-        let knownSensors = identity.model == "Mac16,10"
+        let date = Date()
+        let temperatures: (cpu: TemperatureReading, gpu: TemperatureReading)
+        if identity.model == "Mac16,10" {
+            temperatures = temperatureSampler.sample(
+                now: ProcessInfo.processInfo.systemUptime, read: readFloat, reconnect: reopen
+            )
+        } else {
+            temperatures = (.unsupported, .unsupported)
+        }
         return Telemetry(
-            date: Date(),
-            cpu: knownSensors ? hottest(Self.cpuKeys) : nil,
-            gpu: knownSensors ? hottest(Self.gpuKeys) : nil,
+            date: date, cpuSensors: temperatures.cpu, gpuSensors: temperatures.gpu,
             fan: fan(),
             identity: identity,
             thermalState: ProcessInfo.processInfo.thermalState
@@ -156,20 +179,27 @@ public final class Hardware {
         }
     }
 
-    private func hottest(_ keys: [String]) -> Double? {
-        let values = keys.compactMap(float).filter { (0...125).contains($0) && $0 > 0 }
-        guard values.count == keys.count else { return nil }
-        return values.max()
+    private func openStatus() -> CInt {
+        guard connection == 0 else { return 0 }
+        var newConnection: FPSMCConnection = 0
+        let status = FPSMCOpen(&newConnection)
+        if status == 0 { connection = newConnection }
+        return status
     }
 
-    private func open() -> Bool {
-        connection != 0 || FPSMCOpen(&connection) == 0
-    }
+    private func open() -> Bool { openStatus() == 0 }
 
     private func float(_ key: String) -> Double? {
+        try? readFloat(key).get()
+    }
+
+    private func readFloat(_ key: String) -> Result<Double, TemperatureSampler.Failure> {
+        let opened = openStatus()
+        guard opened == 0 else { return .failure(.open(opened)) }
         var value = 0.0
-        guard open(), FPSMCReadFloat(connection, key, &value) == 0, value.isFinite else { return nil }
-        return value
+        let status = FPSMCReadFloat(connection, key, &value)
+        guard status == 0 else { return .failure(.read(status)) }
+        return .success(value)
     }
 
     private func byte(_ key: String) -> UInt8? {

@@ -11,6 +11,7 @@ struct MonitorView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let model: PilotModel
     var isPopover: Bool = false
+    var openPanelWindow: ((String) -> Void)?
 
     @State private var showCurvePreview = false
     @State private var monitorID = UUID()
@@ -92,8 +93,7 @@ struct MonitorView: View {
 
                     if isPopover {
                         Button {
-                            openWindow(id: "monitor")
-                            NSApp.activate()
+                            showWindow("monitor")
                         } label: {
                             Image(systemName: "arrow.up.left.and.arrow.down.right")
                                 .font(.system(size: 11, weight: .semibold))
@@ -116,8 +116,10 @@ struct MonitorView: View {
         if model.isAdaptiveActive {
             return "\(model.profile.name)曲线 · \(Int(model.profile.startTemperature))° 起转"
         }
-        if let identity = displayedSample?.identity, !identity.model.isEmpty {
-            return identity.verified ? "\(identity.model) · 温控就绪" : "\(identity.model) · 只读监测"
+        if let sample = displayedSample, !sample.identity.model.isEmpty {
+            let identity = sample.identity
+            if !identity.verified { return "\(identity.model) · 只读监测" }
+            return sample.controlTemperature == nil ? identity.model : "\(identity.model) · 温控就绪"
         }
         return "实时硬件遥测"
     }
@@ -130,8 +132,12 @@ struct MonitorView: View {
     }
 
     private var temperatureCard: some View {
-        let cpu = displayedSample?.cpu
-        let gpu = displayedSample?.gpu
+        let cpuSensors = displayedSample?.cpuSensors
+        let gpuSensors = displayedSample?.gpuSensors
+        let cpu = cpuSensors?.hottest
+        let gpu = gpuSensors?.hottest
+        let partialReadings = [partialCount("CPU", cpuSensors), partialCount("GPU", gpuSensors)].compactMap { $0 }
+        let partialSummary = partialReadings.isEmpty ? nil : "读数不完整 · " + partialReadings.joined(separator: " · ")
         let tempRatio = cpu.map { clampRatio(($0 - 35) / 65) } ?? 0
         let band = cpu.map(TemperatureBand.init(celsius:))
         let usage = monitorVisible ? model.cpuUsagePercent.map { (Double($0) / 100).formatted(.percent) } : nil
@@ -187,7 +193,7 @@ struct MonitorView: View {
             )
 
             HStack(alignment: .firstTextBaseline) {
-                Text("GPU 热点")
+                Text(gpuSensors?.isPartial == true ? "GPU 温度" : "GPU 热点")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -202,12 +208,21 @@ struct MonitorView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+            if let partialSummary {
+                Text(partialSummary)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .pilotCard(cornerRadius: 22)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(temperatureAccessibilityLabel(cpu: cpu, gpu: gpu, band: band, usage: usage))
+        .accessibilityLabel(temperatureAccessibilityLabel(
+            cpu: cpu, gpu: gpu, band: band, usage: usage, partialSummary: partialSummary,
+            gpuPartial: gpuSensors?.isPartial == true
+        ))
     }
 
     private var fanCard: some View {
@@ -493,8 +508,7 @@ struct MonitorView: View {
         GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
                 Button {
-                    openWindow(id: "calibration")
-                    NSApp.activate()
+                    showWindow("calibration")
                 } label: {
                     HStack(spacing: 6) {
                         if model.calibration.stage == .running {
@@ -518,8 +532,7 @@ struct MonitorView: View {
                 Menu {
                     if isPopover {
                         Button("在独立窗口中打开") {
-                            openWindow(id: "monitor")
-                            NSApp.activate()
+                            showWindow("monitor")
                         }
                         Divider()
                     }
@@ -563,6 +576,13 @@ struct MonitorView: View {
         PilotTheme.statusTint(phase: model.status.phase, fanMode: displayedSample?.fan?.mode)
     }
 
+    private func showWindow(_ id: String) {
+        if let openPanelWindow { openPanelWindow(id) } else {
+            openWindow(id: id)
+            NSApp.activate()
+        }
+    }
+
     private func clampRatio(_ value: Double) -> Double {
         min(1, max(0, value))
     }
@@ -575,12 +595,21 @@ struct MonitorView: View {
         Int(value.rounded()).formatted()
     }
 
-    private func temperatureAccessibilityLabel(cpu: Double?, gpu: Double?, band: TemperatureBand?, usage: String?) -> String {
+    private func partialCount(_ chip: String, _ reading: TemperatureReading?) -> String? {
+        guard let reading, reading.isPartial else { return nil }
+        return "\(chip) \(reading.available)/\(reading.total)"
+    }
+
+    private func temperatureAccessibilityLabel(
+        cpu: Double?, gpu: Double?, band: TemperatureBand?, usage: String?, partialSummary: String?, gpuPartial: Bool
+    ) -> String {
         let cpuText = cpu.map { "CPU 温度 \(degrees($0)) 摄氏度" } ?? "CPU 温度不可用"
-        let gpuText = gpu.map { "GPU 热点 \(degrees($0)) 摄氏度" } ?? "GPU 热点不可用"
+        let gpuLabel = gpuPartial ? "GPU 温度" : "GPU 热点"
+        let gpuText = gpu.map { "\(gpuLabel) \(degrees($0)) 摄氏度" } ?? "GPU 温度不可用"
         let thermalText = band.map { "，\($0.label)" } ?? ""
         let usageText = usage.map { "CPU 使用率 \($0)" } ?? "CPU 使用率不可用"
-        return "\(cpuText)\(thermalText)，\(usageText)，\(gpuText)"
+        let coverageText = partialSummary.map { "，\($0)" } ?? ""
+        return "\(cpuText)\(thermalText)，\(usageText)，\(gpuText)\(coverageText)"
     }
 
     private func fanAccessibilityLabel(actual: Double?, target: Double?) -> String {

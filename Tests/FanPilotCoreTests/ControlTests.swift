@@ -83,6 +83,59 @@ struct ControlTests {
         #expect(evaluate(&control, at: 6, raw: nil, owned: 2000) == .release)
     }
 
+    @Test func startingWithAValidSampleGivesTheFirstMissingTickAGracePeriod() {
+        var control = ControlPolicy(completeSampleAt: 10)
+        #expect(evaluate(&control, at: 12, raw: nil) == .hold)
+        #expect(evaluate(&control, at: 15, raw: nil) == .hold)
+        #expect(evaluate(&control, at: 16, raw: nil) == .release)
+    }
+
+    @Test func singleMissingKeyKeepsArmedControlUntilTheCompleteSampleExpires() {
+        var control = ControlPolicy(completeSampleAt: 0)
+        for time in stride(from: 2.0, through: 14.0, by: 2) {
+            #expect(evaluate(&control, at: time, raw: 99, partial: true) == .hold)
+        }
+        #expect(evaluate(&control, at: 16, raw: 99, partial: true) == .release)
+    }
+
+    @Test func partialReadingsCanRaiseAnOwnedTargetAndRestartTheCoolingDwell() {
+        var control = ControlPolicy(completeSampleAt: 0)
+        #expect(evaluate(&control, at: 2, raw: 90, partial: true, owned: 2400) == .set(3000))
+        #expect(evaluate(&control, at: 4, raw: 97, partial: true, owned: 3000) == .set(4900))
+
+        for time in stride(from: 6.0, to: 36.0, by: 2) {
+            #expect(evaluate(&control, at: time, raw: 60, owned: 2400) == .hold)
+        }
+        #expect(evaluate(&control, at: 36, raw: 60, partial: true, owned: 2400) == .hold)
+        #expect(evaluate(&control, at: 38, raw: 60, owned: 2400) == .hold)
+        #expect(evaluate(&control, at: 68, raw: 60, owned: 2400) == .release)
+    }
+
+    @Test func entireGroupLossStillExpiresAfterFiveSecondsDuringPartialControl() {
+        var control = ControlPolicy(completeSampleAt: 0)
+        #expect(evaluate(&control, at: 2, raw: 85, partial: true, owned: 2400) == .hold)
+        #expect(evaluate(&control, at: 4, raw: nil, owned: 2400) == .hold)
+        #expect(evaluate(&control, at: 8, raw: nil, owned: 2400) == .release)
+    }
+
+    @Test func aReturningGroupCanResumePartialControlBeforeTheFirstExpiredTick() {
+        var control = ControlPolicy(completeSampleAt: 0)
+        #expect(evaluate(&control, at: 2, raw: nil, owned: 2400) == .hold)
+        #expect(evaluate(&control, at: 4, raw: nil, owned: 2400) == .hold)
+        #expect(evaluate(&control, at: 6, raw: 85, partial: true, owned: 2400) == .hold)
+    }
+
+    @Test func alternatingMissingAndPartialSamplesCannotExtendTheCompleteSampleDeadline() {
+        var control = ControlPolicy(completeSampleAt: 0)
+        for time in stride(from: 2.0, through: 14.0, by: 4) {
+            #expect(evaluate(&control, at: time, raw: 60, partial: true, owned: 2000) == .hold)
+            if time < 14 {
+                #expect(evaluate(&control, at: time + 2, raw: nil, owned: 2000) == .hold)
+            }
+        }
+        #expect(evaluate(&control, at: 16, raw: nil, owned: 2000) == .release)
+    }
+
     @Test func recoveryRecognizesInterruptedWritesAndForeignTargets() {
         var ownership = FanOwnership(initialTarget: 1000)
         ownership.pendingTarget = 1800
@@ -124,9 +177,10 @@ struct ControlTests {
 
     private func evaluate(
         _ control: inout ControlPolicy, at time: Double, raw: Double?,
-        pressure: ProcessInfo.ThermalState = .nominal, owned: Double? = nil, automaticRPM: Double = 1000
+        partial: Bool = false, pressure: ProcessInfo.ThermalState = .nominal,
+        owned: Double? = nil, automaticRPM: Double = 1000
     ) -> FanAction {
-        control.evaluate(raw: raw, pressure: pressure, now: time, profile: .balanced,
+        control.evaluate(raw: raw, isPartial: partial, pressure: pressure, now: time, profile: .balanced,
                          bounds: bounds, systemRPM: automaticRPM, commanded: owned)
     }
 

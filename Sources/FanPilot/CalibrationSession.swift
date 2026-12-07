@@ -105,7 +105,7 @@ final class CalibrationSession {
     func sample(_ sample: Telemetry, now: TimeInterval, controlPhase: ControlPhase) -> Bool {
         guard stage == .running else { return false }
         guard (sample.thermalState == .nominal || sample.thermalState == .fair),
-              (sample.controlTemperature ?? 0) < 97 else {
+              (sample.highestObservedTemperature ?? 0) < 97 else {
             retryCurrentRound("达到温度或热压力保护条件，本轮已中止。冷却后可重测本轮。")
             return false
         }

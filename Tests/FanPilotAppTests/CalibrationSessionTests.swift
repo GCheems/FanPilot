@@ -97,8 +97,24 @@ struct CalibrationSessionTests {
         session.recordThroughput()
     }
 
-    private func reading(cpu: Double, speed: Double, mode: UInt8? = 0) -> Telemetry {
-        Telemetry(date: .now, cpu: cpu, gpu: 49,
+    @Test func incompleteSampleCannotBiasCalibrationButStillTriggersHeatProtection() {
+        let session = CalibrationSession()
+        #expect(session.begin(reading(cpu: 52, speed: 1000), now: 0))
+
+        let partial = reading(cpu: 60, speed: 1000, cpuKeys: 11)
+        #expect(!session.sample(partial, now: 180, controlPhase: .automatic))
+        #expect(session.stage == .running)
+        #expect(session.validSampleCount == 0)
+
+        let hot = reading(cpu: 97, speed: 1000, cpuKeys: 11)
+        #expect(!session.sample(hot, now: 182, controlPhase: .automatic))
+        #expect(session.stage == .ready)
+        #expect(session.error?.contains("达到温度") == true)
+    }
+
+    private func reading(cpu: Double, speed: Double, mode: UInt8? = 0, cpuKeys: Int = 12) -> Telemetry {
+        Telemetry(date: .now, cpuSensors: .init(hottest: cpu, available: cpuKeys, total: 12),
+                  gpuSensors: .init(hottest: 49, available: 2, total: 2),
                   fan: FanReading(actual: speed, target: speed, minimum: 1000, maximum: 4900, mode: mode),
                   identity: HardwareIdentity(model: "Mac16,10", systemVersion: "27.2.1", verified: true),
                   thermalState: .nominal)

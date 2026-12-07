@@ -67,7 +67,9 @@ struct MonitorDisplayTests {
     }
 
     private func reading(at seconds: TimeInterval, cpu: Double?) -> Telemetry {
-        Telemetry(date: Date(timeIntervalSinceReferenceDate: seconds), cpu: cpu, gpu: 48, fan: fan(1000),
+        Telemetry(date: Date(timeIntervalSinceReferenceDate: seconds),
+                  cpuSensors: .init(hottest: cpu, available: cpu == nil ? 0 : 12, total: 12),
+                  gpuSensors: .init(hottest: 48, available: 2, total: 2), fan: fan(1000),
                   identity: HardwareIdentity(model: "Mac16,10", systemVersion: "27.2.1", verified: true),
                   thermalState: .nominal)
     }

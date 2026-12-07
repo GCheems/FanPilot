@@ -53,6 +53,7 @@ final class PilotModel {
         didSet { if session && !oldValue { wakeMonitor() } }
     }
     @ObservationIgnored private var afterProbe: ProbePurpose?
+    @ObservationIgnored private var launchAdaptive: LaunchAdaptive? = .waitingForTelemetry
     @ObservationIgnored private var sleepObserver: NSObjectProtocol?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var quitObserver: NSObjectProtocol?
@@ -62,6 +63,7 @@ final class PilotModel {
     @ObservationIgnored private var lastApprovalCheck: TimeInterval = -.infinity
 
     private enum ProbePurpose { case adaptive, calibration }
+    private enum LaunchAdaptive { case waitingForTelemetry, waitingForProbe }
 
     init(
         helper: any FanHelperClient = HelperClient(),
@@ -125,7 +127,6 @@ final class PilotModel {
 
     var activeMessage: String {
         if !message.isEmpty { return message }
-        if !status.message.isEmpty { return status.message }
         return destructiveState ? "尚未确认风扇由系统自动控制。" : ""
     }
 
@@ -179,8 +180,7 @@ final class PilotModel {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                if !self.controllerDetected &&
-                    (self.status.phase == .blocked || self.message == Self.controllerPrompt) {
+                if !self.controllerDetected && self.message == Self.controllerPrompt {
                     self.message = ""
                 }
             }
@@ -234,8 +234,15 @@ final class PilotModel {
         }
     }
 
-    func enableAdaptive() async { await prepareControl(.adaptive) }
-    func prepareCalibration() async { await prepareControl(.calibration) }
+    func enableAdaptive() async {
+        launchAdaptive = nil
+        await prepareControl(.adaptive)
+    }
+
+    func prepareCalibration() async {
+        launchAdaptive = nil
+        await prepareControl(.calibration)
+    }
 
     func openApprovalSettings() {
         SMAppService.openSystemSettingsLoginItems()
@@ -243,6 +250,7 @@ final class PilotModel {
 
     func unregisterHelper() async {
         guard calibration.stage != .running, !busy else { return }
+        launchAdaptive = nil
         refreshApproval()
         guard approval == .enabled || approval == .requiresApproval else { return }
         removingHelper = true
@@ -279,6 +287,7 @@ final class PilotModel {
 
     @discardableResult
     func stopControl(requireConfirmation: Bool = false) async -> Bool {
+        launchAdaptive = nil
         generation += 1
         let revision = generation
         afterProbe = nil
@@ -324,6 +333,7 @@ final class PilotModel {
 
     func beginTrial() async {
         guard !busy, hardwareVerified, calibration.stage == .ready else { return }
+        launchAdaptive = nil
         let mode = calibration.mode
         if mode == .system && (session || status.phase == .recovery) {
             guard await stopControl() else { return }
@@ -376,7 +386,7 @@ final class PilotModel {
             recommendedProfile = selected
             UserDefaults.standard.set(selected.rawValue, forKey: "selectedProfile")
             UserDefaults.standard.set(selected.rawValue, forKey: "recommendedProfile")
-            await prepareControl(.adaptive)
+            await enableAdaptive()
             if status.phase.isAdaptiveControl {
                 message = "已应用校准推荐：\(selected.name)"
             }
@@ -387,7 +397,18 @@ final class PilotModel {
         }
     }
 
-    private func prepareControl(_ purpose: ProbePurpose) async {
+    func activateAdaptiveAtLaunchIfReady() async {
+        guard let pending = launchAdaptive, approval == .enabled, canRequestControl, !isAsleep,
+              let sample, let temperature = sample.controlTemperature, let fan = sample.fan,
+              fan.isAutomaticMode, fan.target != nil,
+              sample.thermalState == .nominal || sample.thermalState == .fair else { return }
+        if pending == .waitingForProbe && !fan.canRunProbe(at: temperature) { return }
+
+        launchAdaptive = nil
+        await prepareControl(.adaptive, atLaunch: true)
+    }
+
+    private func prepareControl(_ purpose: ProbePurpose, atLaunch: Bool = false) async {
         guard canRequestControl else { return }
         if controllerDetected {
             message = Self.controllerPrompt
@@ -399,6 +420,10 @@ final class PilotModel {
         }
         approval = daemon.status
         if approval != .enabled {
+            if atLaunch {
+                launchAdaptive = .waitingForTelemetry
+                return
+            }
             if approval != .requiresApproval {
                 do {
                     try daemon.register()
@@ -436,6 +461,13 @@ final class PilotModel {
             else { message = "风扇自检已通过，可以开始校准。" }
             return
         }
+        if atLaunch, let sample, let temperature = sample.controlTemperature,
+           sample.fan?.canRunProbe(at: temperature) != true {
+            launchAdaptive = .waitingForProbe
+            message = "等待温度和转速回落后自检，再开启自适应调速。"
+            controlBusy = false
+            return
+        }
         let response = await helper.request(.probe, profile: profile)
         guard revision == generation else { return }
         controlBusy = false
@@ -467,6 +499,7 @@ final class PilotModel {
         guard !isAsleep else { return }
         if epoch == usageEpoch && percent != cpuUsagePercent { cpuUsagePercent = percent }
         await processSample(reading, now: ProcessInfo.processInfo.systemUptime)
+        await activateAdaptiveAtLaunchIfReady()
     }
 
     private func wakeMonitor() {
@@ -481,9 +514,11 @@ final class PilotModel {
 
     func processSample(_ reading: Telemetry, now: TimeInterval) async {
         sample = reading
-        let menuReading = MenuBarReading(temperature: reading.cpu.flatMap { Int(exactly: $0.rounded()) },
+        let temperature = reading.cpu.flatMap { Int(exactly: $0.rounded()) }
+        let menuReading = MenuBarReading(temperature: temperature,
                                         rpm: reading.fan.flatMap { Int(exactly: $0.actual.rounded()) },
-                                        fanMode: reading.fan?.mode)
+                                        fanMode: reading.fan?.mode,
+                                        temperatureBand: temperature == nil ? nil : reading.cpu.map(TemperatureBand.init(celsius:)))
         if menuReading != menuBarReading { menuBarReading = menuReading }
         let tier = FanSpeedTier.update(fanSpeedTier, with: reading.fan)
         if tier != fanSpeedTier { fanSpeedTier = tier }
@@ -527,8 +562,9 @@ final class PilotModel {
         // Loss of the session is resolved only by a fresh automatic-mode readback.
         if wasRecovering, let next, next.phase != .recovery,
            !(next.phase == .automatic && next.automaticConfirmed == true) { return }
+        let previousMessage = status.message
         status = next ?? HelperStatus(.recovery, "辅助进程连接中断，正在等待确认系统恢复。")
-        if !status.message.isEmpty || wasRecovering {
+        if wasRecovering || (status.message != previousMessage && (!status.message.isEmpty || message == previousMessage)) {
             message = status.message
         }
         if isAdaptiveActive || destructiveState { return }
