@@ -14,6 +14,8 @@ struct MonitorView: View {
     var openPanelWindow: ((String) -> Void)?
 
     @State private var showCurvePreview = false
+    @State private var showApplicationCPU = false
+    @State private var temperatureCardHovered = false
     @State private var monitorID = UUID()
     @State private var monitorVisible: Bool?
     @State private var hiddenSample: Telemetry?
@@ -52,6 +54,7 @@ struct MonitorView: View {
         .background {
             WindowVisibilityReader(onChange: updateVisibility)
         }
+        .onExitCommand(perform: showApplicationCPU ? { showApplicationCPU = false } : nil)
         .onAppear { model.refreshApproval() }
         .onDisappear { updateVisibility(false) }
     }
@@ -134,7 +137,19 @@ struct MonitorView: View {
 
     private var telemetryCards: some View {
         HStack(spacing: 12) {
-            temperatureCard
+            Button {
+                showApplicationCPU.toggle()
+            } label: {
+                temperatureCard
+            }
+            .buttonStyle(.plain)
+            .onHover { temperatureCardHovered = $0 }
+            .help("查看应用 CPU 占用")
+            .accessibilityHint("显示各应用当前的 CPU 占用")
+            .accessibilityInputLabels([Text("查看应用 CPU 占用")])
+            .popover(isPresented: $showApplicationCPU, arrowEdge: .leading) {
+                ApplicationCPUPopover()
+            }
             fanCard
         }
     }
@@ -161,14 +176,18 @@ struct MonitorView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
-                Text("使用率 \(usage ?? "—")")
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .monospacedDigit()
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2.5)
-                    .background(Color.primary.opacity(0.065), in: Capsule())
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: true, vertical: false)
+                HStack(spacing: 4) {
+                    Text("使用率 \(usage ?? "—")")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .monospacedDigit()
+                    Image(systemName: "chevron.backward")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2.5)
+                .background(Color.primary.opacity(0.065), in: Capsule())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             if let cpu {
@@ -225,7 +244,8 @@ struct MonitorView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .pilotCard(cornerRadius: 22)
+        .pilotCard(cornerRadius: 22, tint: temperatureCardHovered || showApplicationCPU ? .primary : nil)
+        .contentShape(.interaction, RoundedRectangle(cornerRadius: 22))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(temperatureAccessibilityLabel(
             cpu: cpu, gpu: gpu, band: band, usage: usage, partialSummary: partialSummary,
