@@ -2,8 +2,7 @@ import CSMC
 import Foundation
 import IOKit
 
-public struct FanReading: Equatable, Sendable {
-    public static let maximumProbeTemperature = 70.0
+public struct FanReading: Codable, Equatable, Sendable {
     public var actual: Double
     public var target: Double?
     public var minimum: Double?
@@ -14,9 +13,9 @@ public struct FanReading: Equatable, Sendable {
 
     public static func isAutomaticMode(_ mode: UInt8?) -> Bool { mode == 0 || mode == 3 }
 
-    public func canRunProbe(at temperature: Double) -> Bool {
+    public var canRunProbe: Bool {
         guard let target else { return false }
-        return temperature <= Self.maximumProbeTemperature && max(actual, target) <= 1600
+        return max(actual, target) <= 1600
     }
 }
 
@@ -34,13 +33,27 @@ public struct RPMBounds: Equatable, Sendable {
     public func clamp(_ rpm: Double) -> Double { min(maximum, max(minimum, rpm)) }
 }
 
-public struct Telemetry: Equatable, Sendable {
+public struct Telemetry: Codable, Equatable, Sendable {
     public let date: Date
     public let cpuSensors: TemperatureReading
     public let gpuSensors: TemperatureReading
     public let fan: FanReading?
     public let identity: HardwareIdentity
-    public let thermalState: ProcessInfo.ThermalState
+    private let thermalStateRawValue: Int
+
+    public var thermalState: ProcessInfo.ThermalState {
+        ProcessInfo.ThermalState(rawValue: thermalStateRawValue) ?? .critical
+    }
+
+    init(date: Date, cpuSensors: TemperatureReading, gpuSensors: TemperatureReading,
+         fan: FanReading?, identity: HardwareIdentity, thermalState: ProcessInfo.ThermalState) {
+        self.date = date
+        self.cpuSensors = cpuSensors
+        self.gpuSensors = gpuSensors
+        self.fan = fan
+        self.identity = identity
+        thermalStateRawValue = thermalState.rawValue
+    }
 
     public var cpu: Double? { cpuSensors.complete }
     public var gpu: Double? { gpuSensors.complete }
@@ -62,7 +75,7 @@ public struct Telemetry: Equatable, Sendable {
     }
 }
 
-public struct HardwareIdentity: Equatable, Sendable {
+public struct HardwareIdentity: Codable, Equatable, Sendable {
     public let model: String
     public let systemVersion: String
     public let build: String
@@ -239,8 +252,9 @@ public actor TelemetryReader {
     public func read() -> Telemetry { hardware.telemetry() }
     public func readForMonitor(usageEpoch: UInt64?) -> (reading: Telemetry, cpuPercent: Int?) {
         let reading = hardware.telemetry()
-        return (reading, usageEpoch.flatMap { cpuUsage.read(epoch: $0) })
+        return (reading, readCPUUsage(epoch: usageEpoch))
     }
+    public func readCPUUsage(epoch: UInt64?) -> Int? { epoch.flatMap { cpuUsage.read(epoch: $0) } }
     public func readFanMode() -> UInt8? { hardware.fanMode() }
     public func reopen() { hardware.reopen() }
 }

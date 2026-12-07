@@ -6,12 +6,13 @@ struct CurvePreviewView: View {
     let profile: Profile
     let sample: Telemetry?
     let isAdaptiveActive: Bool
+    let controlTemperature: Double?
 
     private struct CurvePoint: Identifiable {
         let profile: Profile
         let temperature: Double
         let rpm: Double
-        var id: String { "\(profile.rawValue)-\(Int(temperature))" }
+        var id: String { "\(profile.rawValue)-\(temperature)" }
     }
 
     var body: some View {
@@ -27,9 +28,9 @@ struct CurvePreviewView: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if let temp = sample?.controlTemperature {
+                if let temp = controlTemperature ?? sample?.controlTemperature {
                     let target = profile.rpm(at: temp).map(bounds.clamp)
-                    Text(target.map { "参考 \(Int($0.rounded()).formatted()) RPM" } ?? "待命（<\(Int(profile.startTemperature))°）")
+                    Text(target.map { "曲线参考 \(Int($0.rounded()).formatted()) RPM" } ?? "待命（≤\(Int(profile.startTemperature))°）")
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .foregroundStyle(target != nil ? Color.primary : Color.secondary)
                         .monospacedDigit()
@@ -47,7 +48,7 @@ struct CurvePreviewView: View {
                         y: .value("转速", point.rpm),
                         series: .value("曲线", point.profile.rawValue)
                     )
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
                     .foregroundStyle(Color.secondary.opacity(0.24))
                     .lineStyle(StrokeStyle(lineWidth: 1.0, dash: [3, 3]))
                 }
@@ -58,7 +59,7 @@ struct CurvePreviewView: View {
                         yStart: .value("下限", bounds.minimum),
                         yEnd: .value("转速", point.rpm)
                     )
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
                     .foregroundStyle(
                         LinearGradient(
                             colors: [Color.primary.opacity(0.11), Color.primary.opacity(0.0)],
@@ -72,12 +73,12 @@ struct CurvePreviewView: View {
                         y: .value("转速", point.rpm),
                         series: .value("曲线", "active")
                     )
-                    .interpolationMethod(.monotone)
+                    .interpolationMethod(.linear)
                     .foregroundStyle(Color.primary.opacity(0.88))
                     .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round, lineJoin: .round))
                 }
 
-                if let temp = sample?.adaptiveTemperature, let rpm = sample?.fan?.actual {
+                if let temp = controlTemperature ?? sample?.adaptiveTemperature, let rpm = sample?.fan?.actual {
                     let x = min(98, max(55, temp))
                     let y = min(bounds.maximum, max(bounds.minimum, rpm))
                     let dotColor: Color = isAdaptiveActive ? .accentColor : .primary
@@ -128,12 +129,7 @@ struct CurvePreviewView: View {
     }
 
     private func points(for profile: Profile, bounds: RPMBounds) -> [CurvePoint] {
-        var temps = Array(stride(from: 55.0, through: 98.0, by: 1.0))
-        if !temps.contains(profile.startTemperature) {
-            temps.append(profile.startTemperature)
-            temps.sort()
-        }
-        return temps.map { temp in
+        ([55] + profile.curveBreakpoints + [98]).map { temp in
             let rpm = profile.rpm(at: temp).map(bounds.clamp) ?? bounds.minimum
             return CurvePoint(profile: profile, temperature: temp, rpm: rpm)
         }

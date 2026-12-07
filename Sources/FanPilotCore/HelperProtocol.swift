@@ -15,6 +15,18 @@ public enum ControlPhase: String, Codable, Sendable {
     public var isAdaptiveControl: Bool { self == .armed || self == .controlling }
 }
 
+public struct ControlSnapshot: Codable, Equatable, Sendable {
+    public let telemetry: Telemetry
+    public let sampledAt: TimeInterval
+    public let controlTemperature: Double?
+
+    public init(telemetry: Telemetry, sampledAt: TimeInterval, controlTemperature: Double?) {
+        self.telemetry = telemetry
+        self.sampledAt = sampledAt
+        self.controlTemperature = controlTemperature
+    }
+}
+
 public struct HelperStatus: Codable, Equatable, Sendable {
     public let phase: ControlPhase
     public let message: String
@@ -24,10 +36,12 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     public let automaticConfirmed: Bool?
     // A probe was deferred, or was safely released, because telemetry was temporarily unsuitable.
     public let probeConditionsPending: Bool?
+    public let snapshot: ControlSnapshot?
 
     public init(
         _ phase: ControlPhase, _ message: String = "", verified: Bool = false,
-        rpm: Double? = nil, automaticConfirmed: Bool? = nil, probeConditionsPending: Bool? = nil
+        rpm: Double? = nil, automaticConfirmed: Bool? = nil, probeConditionsPending: Bool? = nil,
+        snapshot: ControlSnapshot? = nil
     ) {
         self.phase = phase
         self.message = message
@@ -35,6 +49,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         requestedRPM = rpm
         self.automaticConfirmed = automaticConfirmed
         self.probeConditionsPending = probeConditionsPending
+        self.snapshot = snapshot
     }
 
     public func encoded() -> String {

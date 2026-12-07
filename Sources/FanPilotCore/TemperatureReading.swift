@@ -1,4 +1,4 @@
-public struct TemperatureReading: Equatable, Sendable {
+public struct TemperatureReading: Codable, Equatable, Sendable {
     public let hottest: Double?
     public let available: Int
     public let total: Int

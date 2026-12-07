@@ -16,18 +16,35 @@ struct ControlTests {
 
     @Test func curveAnchorsAndProfiles() {
         #expect(Profile.balanced.rpm(at: 65) == nil)
-        #expect(Profile.balanced.rpm(at: 80) == 2000)
-        #expect(Profile.balanced.rpm(at: 82.5) == 2200)
+        #expect(Profile.balanced.rpm(at: 80) == 2100)
+        #expect(Profile.balanced.rpm(at: 82.5) == 2250)
         #expect(Profile.balanced.rpm(at: 97) == 4900)
         #expect(Profile.balanced.rpm(at: .nan) == nil)
         #expect(Profile.quieter.rpm(at: 80) == 1850)
-        #expect(Profile.cooler.rpm(at: 80) == 2240)
-        #expect(Profile.cooler.rpm(at: 94) == Profile.quieter.rpm(at: 94))
+        #expect(Profile.quieter.rpm(at: 83) == 2000)
+        #expect(Profile.cooler.rpm(at: 67) == nil)
+        #expect(Profile.cooler.rpm(at: 70) == 2400)
+        #expect(Profile.cooler.rpm(at: 75) == 3600)
+        #expect(Profile.cooler.rpm(at: 80) == 4900)
+        #expect(Profile.cooler.curveBreakpoints == [67, 70, 75, 80])
+        #expect(Profile.quieter.curveBreakpoints.contains(86.875))
         #expect(Profile.ordered == [.quieter, .balanced, .cooler])
         for profile in Profile.ordered {
             #expect(profile.rpm(at: profile.startTemperature) == nil)
             #expect(profile.rpm(at: profile.startTemperature + 0.5) != nil)
         }
+    }
+
+    @Test func coolingProfileUsesTheCurrentHotspotToTakeOverAndRaiseToFullSpeed() {
+        var policy = ControlPolicy()
+        #expect(evaluate(&policy, at: 0, raw: 60, profile: .cooler) == .hold)
+        #expect(evaluate(&policy, at: 2, raw: 75, profile: .cooler) == .set(3600))
+        #expect(evaluate(&policy, at: 4, raw: 80, owned: 4850, profile: .cooler) == .set(4900))
+        #expect(evaluate(&policy, at: 6, raw: 62, owned: 4900, profile: .cooler) == .hold)
+        #expect(evaluate(&policy, at: 8, raw: 80, pressure: .serious, owned: 4900, profile: .cooler) == .release)
+
+        var automatic = ControlPolicy()
+        #expect(evaluate(&automatic, at: 0, raw: 70, automaticRPM: 3800, profile: .cooler) == .hold)
     }
 
     @Test func fanAutomaticModeAndIdentitySummary() {
@@ -66,6 +83,23 @@ struct ControlTests {
             #expect(evaluate(&control, at: time, raw: 60, owned: 2400) == .hold)
         }
         #expect(evaluate(&control, at: 30, raw: 60, owned: 2400) == .release)
+    }
+
+    @Test func smallRiseRequiresTwoFreshSamplesButHighTemperatureBypassesThatWait() {
+        var isolatedSpike = ControlPolicy()
+        #expect(evaluate(&isolatedSpike, at: 0, raw: 80, owned: 2100) == .hold)
+        #expect(evaluate(&isolatedSpike, at: 2, raw: 88, owned: 2100) == .hold)
+        #expect(evaluate(&isolatedSpike, at: 4, raw: 80, owned: 2100) == .hold)
+        #expect(evaluate(&isolatedSpike, at: 6, raw: 97, owned: 2100) == .set(4900))
+
+        var sustainedRise = ControlPolicy()
+        #expect(evaluate(&sustainedRise, at: 0, raw: 80, owned: 2100) == .hold)
+        #expect(evaluate(&sustainedRise, at: 2, raw: 86, owned: 2100) == .hold)
+        #expect(evaluate(&sustainedRise, at: 4, raw: 86, owned: 2100) == .set(2242))
+
+        var high = ControlPolicy()
+        #expect(evaluate(&high, at: 0, raw: 80, owned: 2100) == .hold)
+        #expect(evaluate(&high, at: 2, raw: 90, owned: 2100) == .set(2233))
     }
 
     @Test func emergencyBypassesDwellAndPressureReleases() {
@@ -157,6 +191,7 @@ struct ControlTests {
         let status = try #require(HelperStatus.decode(legacy))
         #expect(status.phase == .automatic)
         #expect(status.automaticConfirmed == nil)
+        #expect(status.snapshot == nil)
 
         let confirmed = HelperStatus(.automatic, verified: true, automaticConfirmed: true)
         #expect(HelperStatus.decode(confirmed.encoded()) == confirmed)
@@ -178,9 +213,9 @@ struct ControlTests {
     private func evaluate(
         _ control: inout ControlPolicy, at time: Double, raw: Double?,
         partial: Bool = false, pressure: ProcessInfo.ThermalState = .nominal,
-        owned: Double? = nil, automaticRPM: Double = 1000
+        owned: Double? = nil, automaticRPM: Double = 1000, profile: Profile = .balanced
     ) -> FanAction {
-        control.evaluate(raw: raw, isPartial: partial, pressure: pressure, now: time, profile: .balanced,
+        control.evaluate(raw: raw, isPartial: partial, pressure: pressure, now: time, profile: profile,
                          bounds: bounds, systemRPM: automaticRPM, commanded: owned)
     }
 

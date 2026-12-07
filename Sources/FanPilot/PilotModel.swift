@@ -17,8 +17,9 @@ final class PilotModel {
     private static let approvalPrompt = "在系统设置的登录项中允许 FanPilot，然后继续。"
     private static let externalManualPrompt = "检测到外部手动模式，请先用原控制工具切回系统自动。"
     private static let controllerPrompt = "请先退出 Macs Fan Control 或其他正在运行的风扇工具。"
-    private static let waitingForProbePrompt = "温度降到 \(Int(FanReading.maximumProbeTemperature)) °C 或以下、转速回落后，将自动自检并开启自适应。"
+    private static let waitingForProbePrompt = "等待读数有效、系统热压力和风扇转速回落后，将自动自检并开启自适应。"
     private static let adaptiveRetryDelays: [TimeInterval] = [5, 15, 30]
+    private static let startupAutomaticKey = "startupUsesSystemAutomatic"
 
     private(set) var sample: Telemetry?
     private(set) var history: [Telemetry] = []
@@ -40,7 +41,7 @@ final class PilotModel {
     }
     let calibration = CalibrationSession()
 
-    @ObservationIgnored private let reader = TelemetryReader()
+    @ObservationIgnored private let reader: any PilotTelemetryReader
     @ObservationIgnored private let helper: any FanHelperClient
     @ObservationIgnored private let daemon: any HelperRegistration
     @ObservationIgnored private let detectController: @MainActor () -> Bool
@@ -57,13 +58,14 @@ final class PilotModel {
         didSet { if session && !oldValue { wakeMonitor() } }
     }
     @ObservationIgnored private var afterProbe: ProbePurpose?
-    private var pendingAdaptive: PendingAdaptive? = PendingAdaptive()
+    private var pendingAdaptive: PendingAdaptive?
     @ObservationIgnored private var sleepObserver: NSObjectProtocol?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var quitObserver: NSObjectProtocol?
     @ObservationIgnored private var activeObserver: NSObjectProtocol?
     @ObservationIgnored private var isAsleep = false
     @ObservationIgnored private var lastDataUptime: TimeInterval?
+    @ObservationIgnored private var smoothedMenuTemperature: Double?
     @ObservationIgnored private(set) var historyBreaks: Set<Date> = []
     @ObservationIgnored private var needsHistoryBreak = false
     @ObservationIgnored private var lastApprovalCheck: TimeInterval = -.infinity
@@ -82,13 +84,16 @@ final class PilotModel {
         daemon: any HelperRegistration = SMAppService.daemon(plistName: HelperTrust.daemonPlist),
         detectController: @escaping @MainActor () -> Bool = { PilotModel.externalControllerRunning() },
         defaults: UserDefaults = .standard,
-        uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        reader: any PilotTelemetryReader = TelemetryReader()
     ) {
         self.helper = helper
         self.daemon = daemon
         self.detectController = detectController
         self.defaults = defaults
         self.uptime = uptime
+        self.reader = reader
+        if !defaults.bool(forKey: Self.startupAutomaticKey) { pendingAdaptive = PendingAdaptive() }
         if let configured = defaults.string(forKey: "selectedProfile"),
            let previous = Profile(rawValue: configured) {
             profile = previous
@@ -126,6 +131,11 @@ final class PilotModel {
         status.phase.isAdaptiveControl || status.phase == .probing
     }
     var isWaitingForAdaptive: Bool { pendingAdaptive?.waitsForProbe == true }
+    var controlTemperature: Double? {
+        guard status.phase.isAdaptiveControl, let snapshot = status.snapshot,
+              (0...4).contains(uptime() - snapshot.sampledAt) else { return nil }
+        return snapshot.controlTemperature
+    }
 
     var monitoringInterval: TimeInterval {
         !visibleMonitors.isEmpty || calibrationVisible || calibration.stage == .running || session || busy ? 2 : 4
@@ -177,9 +187,11 @@ final class PilotModel {
                 guard let self else { return }
                 self.isAsleep = true
                 self.needsHistoryBreak = true
+                self.smoothedMenuTemperature = nil
                 self.resetCPUUsage()
                 self.fanSpeedTier = nil
                 self.wakeMonitor()
+                self.calibration.resetCooldown()
                 if self.calibration.stage == .running {
                     self.calibration.retryCurrentRound("睡眠已中断本轮采样，可冷却后重测本轮。")
                 }
@@ -363,6 +375,15 @@ final class PilotModel {
         calibration.reset()
     }
 
+    func prepareCalibrationRetest(_ mode: CalibrationMode) async {
+        guard calibration.stage == .summary, !busy, !isAsleep, !destructiveState,
+              status.phase != .probing else { return }
+        if session || isAdaptiveActive {
+            guard await stopControl(requireConfirmation: true) else { return }
+        }
+        calibration.prepareRetest(mode)
+    }
+
     func beginTrial() async {
         guard !busy, hardwareVerified, calibration.stage == .ready else { return }
         pendingAdaptive = nil
@@ -385,7 +406,7 @@ final class PilotModel {
             message = Self.controllerPrompt
             return
         }
-        guard calibration.begin(reading, now: ProcessInfo.processInfo.systemUptime) else { return }
+        guard calibration.begin(reading, now: uptime()) else { return }
         wakeMonitor()
         if let testProfile = mode.profile {
             let accepted = await startSession(testProfile)
@@ -419,28 +440,39 @@ final class PilotModel {
             return
         }
 
-        let needsHelper = daemon.status == .enabled || session || isAdaptiveActive
-        if !needsHelper {
-            let revision = generation
-            controlBusy = true
-            let mode = await reader.readFanMode()
-            guard revision == generation else { return }
-            controlBusy = false
-            guard FanReading.isAutomaticMode(mode) else {
-                message = "尚未确认风扇处于系统自动，无法应用校准推荐。"
-                return
-            }
-        }
-        guard await stopControl(requireConfirmation: needsHelper) else { return }
+        guard await confirmSystemAutomatic() else { return }
+        defaults.set(true, forKey: Self.startupAutomaticKey)
         recommendedProfile = nil
         defaults.removeObject(forKey: "recommendedProfile")
         message = "已应用校准推荐：系统自动"
     }
 
+    func selectSystemAutomatic() async {
+        guard !busy, !isAsleep, await confirmSystemAutomatic() else { return }
+        defaults.set(true, forKey: Self.startupAutomaticKey)
+    }
+
+    private func confirmSystemAutomatic() async -> Bool {
+        pendingAdaptive = nil
+        let needsHelper = daemon.status == .enabled || session || isAdaptiveActive || destructiveState
+        if !needsHelper {
+            let revision = generation
+            controlBusy = true
+            let mode = await reader.readFanMode()
+            guard revision == generation else { return false }
+            controlBusy = false
+            guard FanReading.isAutomaticMode(mode) else {
+                message = "尚未确认风扇处于系统自动。"
+                return false
+            }
+        }
+        return await stopControl(requireConfirmation: needsHelper)
+    }
+
     func activatePendingAdaptiveIfReady() async {
         guard let pending = pendingAdaptive, approval == .enabled, canRequestControl, !isAsleep,
               uptime() >= pending.retryAt, let reading = automaticControlReading,
-              !pending.waitsForProbe || reading.fan.canRunProbe(at: reading.temperature) else { return }
+              !pending.waitsForProbe || reading.fan.canRunProbe else { return }
 
         pendingAdaptive = nil
         let recommended = pending.recommendedProfile
@@ -529,7 +561,7 @@ final class PilotModel {
             await completePreparation(purpose)
             return
         }
-        let canProbe = automaticControlReading.map { $0.fan.canRunProbe(at: $0.temperature) } ?? false
+        let canProbe = automaticControlReading.map { $0.fan.canRunProbe } ?? false
         if !canProbe && deferProbeIfAdaptive(purpose) {
             controlBusy = false
             return
@@ -548,7 +580,9 @@ final class PilotModel {
     private func completePreparation(_ purpose: ProbePurpose) async {
         switch purpose {
         case .adaptive(let selected, let recommended):
-            if await startSession(selected), recommended {
+            guard await startSession(selected) else { return }
+            defaults.set(false, forKey: Self.startupAutomaticKey)
+            if recommended {
                 saveProfile(selected)
                 recommendedProfile = selected
                 defaults.set(selected.rawValue, forKey: "recommendedProfile")
@@ -574,13 +608,29 @@ final class PilotModel {
         return accepted
     }
 
-    private func poll() async {
+    func poll() async {
         guard !isAsleep else { return }
+        let revision = generation
         let epoch = visibleMonitors.isEmpty ? nil : usageEpoch
-        let (reading, percent) = await reader.readForMonitor(usageEpoch: epoch)
-        guard !isAsleep else { return }
+        let checkedSession = session && !busy
+        let snapshot = checkedSession ? await refreshSession() : nil
+        guard !isAsleep, generation == revision else { return }
+
+        let reading: Telemetry
+        let percent: Int?
+        let sampledAt: TimeInterval
+        if let snapshot, (0...3).contains(uptime() - snapshot.sampledAt),
+           lastDataUptime.map({ snapshot.sampledAt > $0 }) ?? true {
+            reading = snapshot.telemetry
+            sampledAt = snapshot.sampledAt
+            percent = await reader.readCPUUsage(epoch: epoch)
+        } else {
+            (reading, percent) = await reader.readForMonitor(usageEpoch: epoch)
+            sampledAt = uptime()
+        }
+        guard !isAsleep, generation == revision else { return }
         if epoch == usageEpoch && percent != cpuUsagePercent { cpuUsagePercent = percent }
-        await processSample(reading, now: ProcessInfo.processInfo.systemUptime)
+        await processSample(reading, now: sampledAt, refreshControl: !checkedSession)
         await activatePendingAdaptiveIfReady()
     }
 
@@ -594,10 +644,16 @@ final class PilotModel {
         if cpuUsagePercent != nil { cpuUsagePercent = nil }
     }
 
-    func processSample(_ reading: Telemetry, now: TimeInterval) async {
+    func processSample(_ reading: Telemetry, now: TimeInterval, refreshControl: Bool = true) async {
         sample = reading
+        let gap = lastDataUptime.map { now - $0 }
         let hottestCPU = reading.cpuSensors.hottest
-        let temperature = hottestCPU.flatMap { Int(exactly: $0.rounded()) }
+        smoothedMenuTemperature = hottestCPU.map { raw in
+            guard let previous = smoothedMenuTemperature, let gap, (0...6).contains(gap),
+                  raw < ControlPolicy.emergencyTemperature else { return raw }
+            return previous + (raw - previous) * (1 - exp(-gap / 5))
+        }
+        let temperature = smoothedMenuTemperature.flatMap { Int(exactly: $0.rounded()) }
         let menuReading = MenuBarReading(temperature: temperature,
                                         rpm: reading.fan.flatMap { Int(exactly: $0.actual.rounded()) },
                                         fanMode: reading.fan?.mode,
@@ -609,7 +665,6 @@ final class PilotModel {
         if reading.fan?.isAutomaticMode == true && message == Self.externalManualPrompt {
             message = ""
         }
-        let gap = lastDataUptime.map { now - $0 }
         lastDataUptime = now
         if let gap, gap > 6, calibration.stage == .running {
             calibration.retryCurrentRound("采样中断，可待温度回落后重测本轮。")
@@ -631,7 +686,7 @@ final class PilotModel {
         historyRevision &+= 1
         if approval != .enabled && now - lastApprovalCheck >= 10 { refreshApproval() }
         let revision = generation
-        if session && !busy { await refreshSession() }
+        if refreshControl && session && !busy { _ = await refreshSession() }
         guard !isAsleep, generation == revision else { return }
         if !busy, calibration.stage == .running {
             let completed = calibration.sample(reading, now: now, controlPhase: status.phase)
@@ -645,27 +700,28 @@ final class PilotModel {
         calibration.observeCooldown(reading, now: now)
     }
 
-    private func refreshSession() async {
+    private func refreshSession() async -> ControlSnapshot? {
         let revision = generation
         let next = await helper.request(.status)
-        guard revision == generation else { return }
+        guard revision == generation else { return nil }
         let wasRecovering = destructiveState
         // Loss of the session is resolved only by a fresh automatic-mode readback.
         if wasRecovering, let next, next.phase != .recovery,
-           !(next.phase == .automatic && next.automaticConfirmed == true) { return }
+           !(next.phase == .automatic && next.automaticConfirmed == true) { return nil }
         let previousMessage = status.message
         status = next ?? HelperStatus(.recovery, "辅助进程连接中断，正在等待确认系统恢复。")
         if wasRecovering || (status.message != previousMessage && (!status.message.isEmpty || message == previousMessage)) {
             message = status.message
         }
-        if isAdaptiveActive || destructiveState { return }
+        if isAdaptiveActive || destructiveState { return status.snapshot }
         session = false
         let purpose = afterProbe
         afterProbe = nil
-        if let purpose, status.probeConditionsPending == true && deferProbeIfAdaptive(purpose) { return }
+        if let purpose, status.probeConditionsPending == true && deferProbeIfAdaptive(purpose) { return nil }
         if status.verified && status.phase == .automatic, let purpose {
             await completePreparation(purpose)
         }
+        return nil
     }
 }
 
@@ -677,3 +733,13 @@ protocol HelperRegistration {
 }
 
 extension SMAppService: HelperRegistration {}
+
+protocol PilotTelemetryReader: Sendable {
+    func read() async -> Telemetry
+    func readForMonitor(usageEpoch: UInt64?) async -> (reading: Telemetry, cpuPercent: Int?)
+    func readCPUUsage(epoch: UInt64?) async -> Int?
+    func readFanMode() async -> UInt8?
+    func reopen() async
+}
+
+extension TelemetryReader: PilotTelemetryReader {}

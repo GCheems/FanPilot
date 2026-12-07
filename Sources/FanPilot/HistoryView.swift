@@ -94,7 +94,7 @@ struct HistoryView: View {
                     AreaPlot(plot.primary, x: .value("时间", \.date),
                              yStart: .value("基线", plot.yDomain.lowerBound),
                              yEnd: .value(metric.unit, \.value), series: .value("时间段", \.segment))
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.linear)
                         .foregroundStyle(LinearGradient(
                             colors: [metric.colors[0].opacity(metric.areaTopOpacity), metric.colors[0].opacity(0)],
                             startPoint: .top, endPoint: .bottom
@@ -103,14 +103,14 @@ struct HistoryView: View {
 
                     LinePlot(plot.primary, x: .value("时间", \.date),
                              y: .value(metric.series[0], \.value), series: .value("时间段", \.segment))
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.linear)
                         .foregroundStyle(metric.colors[0])
                         .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round))
                         .accessibilityLabel(metric.series[0])
 
                     LinePlot(plot.secondary, x: .value("时间", \.date),
                              y: .value(metric.series[1], \.value), series: .value("时间段", \.segment))
-                        .interpolationMethod(.catmullRom)
+                        .interpolationMethod(.linear)
                         .foregroundStyle(metric.colors[1])
                         .lineStyle(StrokeStyle(lineWidth: metric == .temperature ? 1.55 : 1.35,
                                                lineCap: .round, dash: metric == .temperature ? [] : [4, 3]))

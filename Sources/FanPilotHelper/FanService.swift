@@ -13,6 +13,7 @@ final class FanService: @unchecked Sendable {
     private var clock: DispatchSourceTimer?
     private var ownership: FanOwnership?
     private var policy = ControlPolicy()
+    private var lastTelemetry: (reading: Telemetry, sampledAt: TimeInterval)?
     private var owner: UUID?
     private var ownerUID: uid_t?
     private var lastHeartbeat: TimeInterval = 0
@@ -180,8 +181,13 @@ final class FanService: @unchecked Sendable {
     private func status() -> HelperStatus {
         let automaticConfirmed = phase == .automatic && owner == nil && ownership == nil &&
             FanReading.isAutomaticMode(hardware.fanMode())
+        let snapshot = phase.isAdaptiveControl ? lastTelemetry.map {
+            ControlSnapshot(telemetry: $0.reading, sampledAt: $0.sampledAt,
+                            controlTemperature: policy.controlTemperature)
+        } : nil
         return HelperStatus(phase, temperatureWarning ?? message, verified: verified, rpm: ownership?.lastTarget,
-                            automaticConfirmed: automaticConfirmed, probeConditionsPending: probeConditionsPending ? true : nil)
+                            automaticConfirmed: automaticConfirmed, probeConditionsPending: probeConditionsPending ? true : nil,
+                            snapshot: snapshot)
     }
 
     private func begin(_ command: HelperCommand, profile: Profile, client: UUID, uid: uid_t) -> HelperStatus {
@@ -216,8 +222,8 @@ final class FanService: @unchecked Sendable {
         guard let fan = sample.fan, fan.target != nil, hardware.verifyControlHardware(fan), fan.isAutomaticMode else {
             return HelperStatus(.blocked, "需要有效的风扇读数和系统自动风扇模式。", verified: verified)
         }
-        if command == .probe && !fan.canRunProbe(at: raw) {
-            return HelperStatus(.blocked, "请停止重负载，待温度和转速回落后再自检", verified: verified,
+        if command == .probe && !fan.canRunProbe {
+            return HelperStatus(.blocked, "请等待风扇转速回落后再自检", verified: verified,
                                 probeConditionsPending: true)
         }
         probeConditionsPending = false
@@ -227,17 +233,19 @@ final class FanService: @unchecked Sendable {
         lastHeartbeat = now
         policy = ControlPolicy(completeSampleAt: lastHeartbeat)
         if command == .start {
+            lastTelemetry = (sample, lastHeartbeat)
             phase = .armed
             message = armedMessage
             return status()
         }
         verified = false
         do {
-            try apply(1800, fan: fan)
+            let goal = max(1800, profile.rpm(at: raw) ?? 1800).rounded()
+            try apply(goal, fan: fan)
             phase = .probing
-            probeTarget = 1800
-            probeDeadline = now + 10
-            message = "正在核对 1,800 RPM 自检"
+            probeTarget = goal
+            probeDeadline = now + max(10, min(16, 6 + abs(goal - fan.actual) / 350))
+            message = "正在核对风扇自检"
         } catch {
             stop(message: String(describing: error), phase: .blocked)
         }
@@ -258,6 +266,7 @@ final class FanService: @unchecked Sendable {
             return
         }
         let sample = hardware.telemetry()
+        let sampledAt = now
         guard sample.thermalState == .nominal || sample.thermalState == .fair else {
             stop(message: "系统热压力较高，已交还 macOS", phase: .blocked, probeConditionsPending: phase == .probing)
             return
@@ -276,6 +285,13 @@ final class FanService: @unchecked Sendable {
             return
         }
         let adaptiveTemperature = sample.adaptiveTemperature
+        if ownership != nil, adaptiveTemperature == nil,
+           let hottest = sample.highestObservedTemperature, hottest >= ControlPolicy.emergencyTemperature {
+            logger.warning("High temperature \(hottest, privacy: .public) °C with insufficient sensor coverage. Returning fan control to macOS.")
+            stop(message: "热点温度达到保护阈值且读数不足，风扇已交还 macOS", phase: .blocked)
+            return
+        }
+        lastTelemetry = (sample, sampledAt)
         if let verification, let goal = ownership?.lastTarget {
             if abs(fan.actual - goal) <= max(180, goal * 0.10) {
                 self.verification = nil
@@ -297,7 +313,6 @@ final class FanService: @unchecked Sendable {
         } else {
             temperatureWarning = nil
         }
-        let sampledAt = now
         let action = policy.evaluate(
             raw: adaptiveTemperature, isPartial: isIncomplete, pressure: sample.thermalState, now: sampledAt,
             profile: profile, bounds: bounds, systemRPM: max(fan.actual, target), commanded: ownership?.lastTarget
@@ -321,14 +336,22 @@ final class FanService: @unchecked Sendable {
                 policy = ControlPolicy(completeSampleAt: sampledAt)
             }
         case .set(let rpm):
-            if let verification, (adaptiveTemperature ?? 0) < 97 {
+            let emergency = (adaptiveTemperature ?? 0) >= ControlPolicy.emergencyTemperature
+            if let verification, !emergency {
                 guard let goal = ownership?.lastTarget,
                       verification.canRaiseTarget(from: goal, to: rpm, actual: fan.actual) else { return }
             }
             do {
+                let previous = ownership?.lastTarget
                 try apply(rpm, fan: fan)
                 phase = .controlling
                 message = ""
+                let reason = if emergency { "high-temperature protection" }
+                    else if previous == nil { "adaptive takeover" }
+                    else if rpm > (previous ?? 0) { "warming" } else { "cooldown" }
+                if let raw = adaptiveTemperature, let filtered = policy.controlTemperature {
+                    logger.info("Fan target \(rpm, privacy: .public) RPM (\(reason, privacy: .public)); observed \(raw, privacy: .public) °C, control \(filtered, privacy: .public) °C, actual \(fan.actual, privacy: .public) RPM.")
+                }
             } catch {
                 stop(message: String(describing: error), phase: .blocked)
             }
@@ -346,18 +369,29 @@ final class FanService: @unchecked Sendable {
                  phase: .blocked, probeConditionsPending: true)
             return
         }
-        guard let goal = probeTarget, let deadline = probeDeadline, temperature <= FanReading.maximumProbeTemperature else {
-            stop(message: "自检已停止，请等待机器冷却", phase: .blocked,
-                 probeConditionsPending: temperature > FanReading.maximumProbeTemperature)
+        guard var goal = probeTarget, let deadline = probeDeadline else {
+            stop(message: "风扇自检状态不可用", phase: .blocked)
             return
         }
-        if abs(fan.actual - goal) <= 170 {
+        let raisedGoal = max(goal, profile.rpm(at: temperature) ?? goal).rounded()
+        if raisedGoal > goal {
+            do {
+                try apply(raisedGoal, fan: fan)
+                goal = raisedGoal
+                probeTarget = goal
+                probeDeadline = max(deadline, now + max(10, min(16, 6 + abs(goal - fan.actual) / 350)))
+            } catch {
+                stop(message: String(describing: error), phase: .blocked)
+                return
+            }
+        }
+        if abs(fan.actual - goal) <= max(170, goal * 0.1) {
             stop(message: "风扇自检通过，已恢复系统自动")
             verified = phase == .automatic
             if verified {
                 logger.notice("Fan probe passed at \(fan.actual, privacy: .public) RPM and automatic mode was confirmed.")
             }
-        } else if now >= deadline {
+        } else if now >= (probeDeadline ?? deadline) {
             stop(message: "自检期间实际转速未跟随目标", phase: .blocked)
         }
     }
@@ -407,6 +441,7 @@ final class FanService: @unchecked Sendable {
         self.probeConditionsPending = false
         verification = nil
         policy = ControlPolicy()
+        lastTelemetry = nil
         temperatureWarning = nil
         if !retry { releaseAttempts = 0 }
         guard journalReady else { return }

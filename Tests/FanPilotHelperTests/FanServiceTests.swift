@@ -47,28 +47,32 @@ struct FanServiceTests {
         #expect(hardware.fanMode() == mode)
     }
 
-    @Test(arguments: [70.0, 70.1])
-    func probeCanStartAtSeventyButReturnsToAutomaticIfTemperatureRises(finalTemperature: Double) throws {
+    @Test(arguments: [70.0, 80.0, 90.0, 97.0])
+    func probeRunsAboveSeventyAndRespectsTheTemperatureCurve(temperature: Double) throws {
         let fixture = ServiceFixture()
-        fixture.hardware.setTemperatures(cpu: 70.1, gpuKeys: 2)
-        let blocked = fixture.request(.probe)
-        #expect(blocked.phase == .blocked)
-        #expect(blocked.probeConditionsPending == true)
-        #expect(fixture.hardware.fanMode() == 0)
-
-        fixture.hardware.setTemperatures(cpu: 70, gpuKeys: 2)
+        fixture.hardware.setTemperatures(cpu: temperature, gpuKeys: 2)
         let probing = fixture.request(.probe)
         #expect(probing.phase == .probing)
-        #expect(probing.requestedRPM == 1800)
-
-        fixture.hardware.setTemperatures(cpu: finalTemperature, gpuKeys: 2)
+        #expect(probing.requestedRPM == max(1800, Profile.balanced.rpm(at: temperature) ?? 1800))
         let finished = fixture.tick(at: 1)
-        let passed = finalTemperature == 70
-        #expect(finished.phase == (passed ? .automatic : .blocked))
-        #expect(finished.verified == passed)
-        #expect((finished.probeConditionsPending == true) == !passed)
+        #expect(finished.phase == .automatic)
+        #expect(finished.verified)
         #expect(fixture.hardware.fanMode() == 0)
         #expect(try fixture.journal.load() == nil)
+    }
+
+    @Test func probeRaisesItsTargetWhenTemperatureRises() throws {
+        let fixture = ServiceFixture()
+        fixture.hardware.setTemperatures(cpu: 80, gpuKeys: 2)
+        #expect(fixture.request(.probe).requestedRPM == 2100)
+        fixture.hardware.setActual(1200)
+        fixture.hardware.setTemperatures(cpu: 97, gpuKeys: 2)
+        let raised = fixture.tick(at: 1)
+        #expect(raised.phase == .probing)
+        #expect(raised.requestedRPM == 4900)
+        fixture.hardware.setActual(4900)
+        #expect(fixture.tick(at: 3).verified)
+        #expect(fixture.hardware.fanMode() == 0)
     }
 
     @Test func temperatureLossWhileControllingHoldsTheTargetBeforeReturningToAutomatic() throws {
@@ -96,6 +100,58 @@ struct FanServiceTests {
         #expect(stopped.message == "GPU 温度读数持续不完整，风扇已交还 macOS")
         #expect(fixture.hardware.fanMode() == 0)
         #expect(try fixture.journal.load() == nil)
+    }
+
+    @Test func knownEmergencyWithInsufficientSensorCoverageReleasesOnTheSameTick() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 80, gpuKeys: 2)
+        _ = fixture.tick(at: 3)
+        _ = fixture.tick(at: 5)
+        try #require(fixture.tick(at: 7).requestedRPM == 1600)
+        fixture.hardware.setActual(1600)
+        fixture.hardware.setTemperatures(cpu: 98, gpuKeys: 0)
+
+        let released = fixture.tick(at: 9)
+        #expect(released.phase == .blocked)
+        #expect(released.message.contains("读数不足"))
+        #expect(released.requestedRPM == nil)
+        #expect(released.snapshot == nil)
+        #expect(fixture.hardware.fanMode() == 0)
+        #expect(try fixture.journal.load() == nil)
+    }
+
+    @Test func coolingProfileCommandsFullSpeedAndReturnsOwnershipOnStop() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 80, gpuKeys: 2)
+        #expect(fixture.request(.start, profile: .cooler).phase == .armed)
+
+        let cooling = fixture.tick(at: 3)
+        #expect(cooling.phase == .controlling)
+        #expect(cooling.requestedRPM == 4900)
+        #expect(fixture.hardware.fanMode() == 1)
+        #expect(try fixture.journal.load()?.lastTarget == 4900)
+        #expect(fixture.request(.stop).automaticConfirmed == true)
+        #expect(fixture.hardware.fanMode() == 0)
+    }
+
+    @Test func statusSharesTheLastControlSampleWithoutResampling() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 80, gpuKeys: 2)
+        let first = fixture.tick(at: 3)
+        #expect(first.snapshot?.sampledAt == 3)
+        #expect(first.snapshot?.telemetry.cpu == 80)
+        #expect(first.snapshot?.controlTemperature == 80)
+
+        fixture.hardware.setTemperatures(cpu: 84, gpuKeys: 2)
+        #expect(fixture.request(.status).snapshot == first.snapshot)
+        let second = fixture.tick(at: 5)
+        #expect(second.snapshot?.sampledAt == 5)
+        #expect(second.snapshot?.telemetry.cpu == 84)
+        #expect((80..<84).contains(second.snapshot?.controlTemperature ?? 0))
+        #expect(HelperStatus.decode(second.encoded()) == second)
     }
 
     @Test(arguments: [false, true])
@@ -254,8 +310,8 @@ private struct ServiceFixture {
         service.start(powerReady: true, automaticallyTick: false)
     }
 
-    func request(_ command: HelperCommand, uid: uid_t = 501) -> HelperStatus {
-        service.handle(command.rawValue, profile: "balanced", client: client, uid: uid)
+    func request(_ command: HelperCommand, uid: uid_t = 501, profile: Profile = .balanced) -> HelperStatus {
+        service.handle(command.rawValue, profile: profile.rawValue, client: client, uid: uid)
     }
 
     func tick(at value: TimeInterval, heartbeat: Bool = true) -> HelperStatus {

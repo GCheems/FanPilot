@@ -123,7 +123,7 @@ struct MonitorView: View {
 
     private var headerSubtitle: String {
         if model.status.phase == .probing {
-            return "正在核对 1,800 RPM 响应"
+            return "正在核对风扇响应"
         }
         if model.isAdaptiveActive {
             return "\(model.profile.name)曲线"
@@ -253,7 +253,8 @@ struct MonitorView: View {
     private var fanCard: some View {
         let fan = displayedSample?.fan
         let actual = fan?.actual
-        let target = model.status.phase == .probing ? 1800.0 : fan?.target
+        let target = model.status.requestedRPM ?? fan?.target
+        let controlTemperature = model.controlTemperature
         let bounds = fan?.bounds ?? FanSpeedTier.displayBounds
         let loadRatio = actual.map { clampRatio(($0 - bounds.minimum) / (bounds.maximum - bounds.minimum)) } ?? 0
         let targetRatio = target.map { clampRatio(($0 - bounds.minimum) / (bounds.maximum - bounds.minimum)) }
@@ -263,7 +264,7 @@ struct MonitorView: View {
                 Image(systemName: model.status.phase == .controlling ? "wind" : "fan")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
-                Text("风扇转速")
+                Text("实际转速")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -300,20 +301,32 @@ struct MonitorView: View {
                 fillColor: model.status.phase == .probing ? PilotTheme.warningAmber : Color.primary.opacity(0.72)
             )
 
-            HStack(alignment: .firstTextBaseline) {
-                Text(model.status.phase == .probing ? "自检目标" : "目标转速")
+            VStack(spacing: 4) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(model.status.phase == .probing ? "自检目标" : "目标转速")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if let target {
+                        Text("\(rpm(target)) RPM")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(model.status.phase == .probing ? PilotTheme.warningAmber : .primary)
+                    } else {
+                        Text(unavailableText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                if let controlTemperature {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("控制温度")
+                        Spacer()
+                        Text("\(degrees(controlTemperature)) °C")
+                            .monospacedDigit()
+                    }
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
-                Spacer()
-                if let target {
-                    Text("\(rpm(target)) RPM")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(model.status.phase == .probing ? PilotTheme.warningAmber : .primary)
-                } else {
-                    Text(unavailableText)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
                 }
             }
         }
@@ -321,7 +334,7 @@ struct MonitorView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .pilotCard(cornerRadius: 22)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(fanAccessibilityLabel(actual: actual, target: target))
+        .accessibilityLabel(fanAccessibilityLabel(actual: actual, target: target, controlTemperature: controlTemperature))
     }
 
     private var controlDeck: some View {
@@ -352,7 +365,7 @@ struct MonitorView: View {
                 onSelect: { next in
                     switch next {
                     case .automatic:
-                        Task { await model.stopControl() }
+                        Task { await model.selectSystemAutomatic() }
                     case .adaptive:
                         Task { await model.enableAdaptive() }
                     }
@@ -429,7 +442,8 @@ struct MonitorView: View {
                 CurvePreviewView(
                     profile: model.profile,
                     sample: displayedSample,
-                    isAdaptiveActive: adaptiveSelected
+                    isAdaptiveActive: adaptiveSelected,
+                    controlTemperature: model.controlTemperature
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
@@ -440,10 +454,11 @@ struct MonitorView: View {
 
     private var probeProgressStrip: some View {
         let actual = displayedSample?.fan?.actual ?? 1000
-        let progress = clampRatio((actual - 1000) / 800)
+        let goal = model.status.requestedRPM ?? 1800
+        let progress = clampRatio((actual - 1000) / max(1, goal - 1000))
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Label("风扇自检中 · 目标 1,800 RPM", systemImage: "gauge.with.dots.needle.67percent")
+                Label("风扇自检中 · 目标 \(rpm(goal)) RPM", systemImage: "gauge.with.dots.needle.67percent")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(PilotTheme.warningAmber)
                 Spacer()
@@ -647,10 +662,11 @@ struct MonitorView: View {
         return "\(cpuText)\(thermalText)，\(usageText)，\(gpuText)\(coverageText)"
     }
 
-    private func fanAccessibilityLabel(actual: Double?, target: Double?) -> String {
+    private func fanAccessibilityLabel(actual: Double?, target: Double?, controlTemperature: Double?) -> String {
         let actualText = actual.map { "实际转速 \(rpm($0)) 转每分" } ?? "实际转速不可用"
         let targetText = target.map { "目标转速 \(rpm($0)) 转每分" } ?? "目标转速不可用"
-        return "\(actualText)，\(targetText)"
+        let temperature = controlTemperature.map { "，控制温度 \(degrees($0)) 摄氏度" } ?? ""
+        return "\(actualText)，\(targetText)\(temperature)"
     }
 }
 

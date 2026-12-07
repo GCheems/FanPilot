@@ -12,17 +12,67 @@ struct CalibrationSessionTests {
         finish(session, starting: 0, temperature: 88, speed: 1000, work: 100)
         #expect(session.mode == .balanced)
 
-        session.observeCooldown(idle, now: 400)
+        cool(session, with: idle, from: 400, through: 426)
         #expect(!session.begin(idle, now: 428))
         #expect(session.begin(idle, now: 430))
         finish(session, starting: 430, temperature: 80, speed: 1940, work: 100)
         #expect(session.mode == .quieter)
 
-        session.observeCooldown(idle, now: 820)
+        cool(session, with: idle, from: 820, through: 848)
         #expect(session.begin(idle, now: 850))
         finish(session, starting: 850, temperature: 83, speed: 1670, work: 98)
         #expect(session.stage == .summary)
         #expect(session.recommendation?.mode == .quieter)
+    }
+
+    @Test func completesFourRoundsAndReportsGPUPercentile() {
+        let session = CalibrationSession()
+        let idle = reading(cpu: 52, speed: 1000)
+        session.selectScope(.complete)
+        let trials: [(mode: CalibrationMode, temperature: Double, speed: Double)] = [
+            (.system, 88, 1100), (.balanced, 86, 1800), (.quieter, 84, 1550), (.cooler, 81, 2000)
+        ]
+        for (index, trial) in trials.enumerated() {
+            let start = Double(index) * 430
+            #expect(session.mode == trial.mode)
+            if index > 0 { cool(session, with: idle, from: start - 30, through: start - 2) }
+            #expect(session.begin(idle, now: start))
+            finish(session, starting: start, temperature: trial.temperature, speed: trial.speed, work: 100)
+        }
+        #expect(session.stage == .summary)
+        #expect(session.roundIndex == 5)
+        #expect(session.results.map(\.mode) == trials.map(\.mode))
+        #expect(session.recommendation?.mode == .quieter)
+        #expect(session.recommendation?.gpuP95 == 49)
+        #expect(session.nearLimitModes == [.balanced, .quieter])
+
+        session.prepareRetest(.quieter)
+        #expect(session.recommendation?.mode == .quieter)
+        session.cancelRetest()
+        #expect(session.stage == .summary)
+        session.prepareRetest(.quieter)
+        cool(session, with: idle, from: 1700, through: 1728)
+        #expect(session.begin(idle, now: 1730))
+        finish(session, starting: 1730, temperature: 88, speed: 1550, work: 99)
+        #expect(session.stage == .summary)
+        #expect(session.results.map(\.mode) == trials.map(\.mode))
+        #expect(session.recommendation?.mode == .cooler)
+    }
+
+    @Test func cooldownRestartsAfterMissingSamplesOrSleep() {
+        let session = CalibrationSession()
+        let idle = reading(cpu: 52, speed: 1000)
+        #expect(session.begin(idle, now: 0))
+        finish(session, starting: 0, temperature: 80, speed: 1100, work: 100)
+        session.observeCooldown(idle, now: 400)
+        #expect(!session.begin(idle, now: 431))
+        #expect(session.cooldownRemaining == 30)
+        cool(session, with: idle, from: 433, through: 459)
+        session.resetCooldown()
+        #expect(!session.begin(idle, now: 461))
+        #expect(session.cooldownRemaining == 30)
+        cool(session, with: idle, from: 463, through: 489)
+        #expect(session.begin(idle, now: 491))
     }
 
     @Test func handlesCancellationAndIncompleteSamples() {
@@ -52,9 +102,9 @@ struct CalibrationSessionTests {
 
         session.observeCooldown(idleMode3, now: 400)
         #expect(session.cooldownRemaining == 30)
-        session.observeCooldown(idleMode3, now: 420)
+        cool(session, with: idleMode3, from: 402, through: 420)
         #expect(session.cooldownRemaining == 10)
-        session.observeCooldown(idleMode3, now: 430)
+        cool(session, with: idleMode3, from: 422, through: 430)
         #expect(session.cooldownRemaining == 0)
 
         #expect(session.begin(idleMode3, now: 430))
@@ -100,6 +150,14 @@ struct CalibrationSessionTests {
         session.throughput = 100
         session.recordThroughput()
         #expect(session.results.isEmpty)
+    }
+
+    private func cool(
+        _ session: CalibrationSession, with sample: Telemetry, from start: Double, through end: Double
+    ) {
+        for time in stride(from: start, through: end, by: 2) {
+            session.observeCooldown(sample, now: time)
+        }
     }
 
     private func finish(

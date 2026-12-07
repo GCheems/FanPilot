@@ -50,9 +50,19 @@ struct CalibrationView: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("本机校准")
                 .font(.system(size: 26, weight: .bold, design: .rounded))
-            Text("用同一项日常负载依次运行三轮（每轮 6 分钟），自动对比温控、性能与转速并推荐最安静的达标曲线。")
+            Text("用同一项工作负载对比温度、完成量和实际转速。每轮采样 6 分钟。")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
+            if session.stage == .ready, !session.hasProgress {
+                Picker("校准范围", selection: Binding(get: { session.scope }, set: { session.selectScope($0) })) {
+                    ForEach(CalibrationSession.Scope.allCases) { scope in
+                        Text(scope.label).tag(scope)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .help("快速模式由均衡结果决定第三轮，完整模式会测系统自动和全部三档曲线。")
+                .padding(.top, 5)
+            }
         }
     }
 
@@ -67,12 +77,17 @@ struct CalibrationView: View {
             return "自动对比档"
         }()
 
-        let items: [(step: Int, title: String, completed: Bool, active: Bool)] = [
-            (1, "系统自动", session.results.count >= 1, session.stage != .summary && session.results.isEmpty),
-            (2, "均衡曲线", session.results.count >= 2, session.stage != .summary && session.results.count == 1),
-            (3, thirdLabel, session.results.count >= 3, session.stage != .summary && session.results.count == 2),
-            (4, "对比推荐", session.stage == .summary && session.recommendation != nil, session.stage == .summary)
-        ]
+        let modes = session.scope == .complete ? ["静音", "狂暴"] : [thirdLabel]
+        let titles = ["系统自动", "均衡"] + modes + ["对比推荐"]
+        let items = titles.enumerated().map { index, title in
+            let step = index + 1
+            let completed = step <= session.results.count ||
+                (step > session.totalRounds && session.stage == .summary && session.recommendation != nil)
+            let isRetest = session.repeatingMode != nil && session.results.indices.contains(index) &&
+                session.results[index].mode == session.repeatingMode
+            return (step: step, title: title, completed: completed && !isRetest,
+                    active: isRetest || (session.repeatingMode == nil && session.stage != .cancelled && step == session.roundIndex))
+        }
 
         return HStack(spacing: 8) {
             ForEach(Array(items.enumerated()), id: \.offset) { index, item in
@@ -198,7 +213,7 @@ struct CalibrationView: View {
         let cooldownStatus = evaluateCooldownStatus()
 
         HStack(alignment: .firstTextBaseline) {
-            Text("第 \(session.roundIndex) 轮 · \(session.mode.name)")
+            Text(session.repeatingMode == nil ? "第 \(session.roundIndex) 轮 · \(session.mode.name)" : "复测 · \(session.mode.name)")
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
             Spacer()
             if let profile = session.mode.profile {
@@ -217,7 +232,7 @@ struct CalibrationView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
         } else {
-            Text("请暂停工作负载，等待机器回到上一轮起始温度附近并稳定 30 秒，再开始本轮采样。")
+            Text("请暂停工作负载，等待机器回到基线起始温度附近并连续稳定 30 秒，再开始本轮采样。")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
             cooldownChecklist(cooldownStatus)
@@ -225,10 +240,11 @@ struct CalibrationView: View {
 
         if model.status.phase == .probing {
             let actual = model.sample?.fan?.actual ?? 1000
-            let progress = min(1, max(0, (actual - 1000) / 800))
+            let goal = model.status.requestedRPM ?? 1800
+            let progress = min(1, max(0, (actual - 1000) / max(1, goal - 1000)))
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Label("正在执行风扇自检 · 目标 1,800 RPM", systemImage: "gauge.with.dots.needle.67percent")
+                    Label("正在执行风扇自检 · 目标 \(Int(goal.rounded()).formatted()) RPM", systemImage: "gauge.with.dots.needle.67percent")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(PilotTheme.warningAmber)
                     Spacer()
@@ -257,7 +273,12 @@ struct CalibrationView: View {
                         .disabled(model.busy || !cooldownStatus.allReady)
                 }
 
-                if !session.results.isEmpty {
+                if session.repeatingMode != nil {
+                    Button("取消复测") { session.cancelRetest() }
+                        .buttonStyle(ClearGlassButtonStyle())
+                        .font(.system(size: 13, weight: .medium))
+                        .disabled(model.busy || model.status.phase == .probing)
+                } else if !session.results.isEmpty {
                     Button("放弃校准") { confirmAbortAll = true }
                         .buttonStyle(ClearGlassButtonStyle())
                         .font(.system(size: 13, weight: .medium))
@@ -523,6 +544,7 @@ struct CalibrationView: View {
                             .buttonStyle(ClearGlassButtonStyle(prominent: true))
                             .font(.system(size: 13, weight: .semibold))
                             .disabled(!model.canApplyRecommendation)
+                        retestMenu
                         Button("重新校准") { model.resetCalibration() }
                             .buttonStyle(ClearGlassButtonStyle())
                             .font(.system(size: 13, weight: .medium))
@@ -537,18 +559,34 @@ struct CalibrationView: View {
                 Text("没有任何一轮同时满足「CPU 温度 P95 ≤ 85 °C」与「吞吐 ≥ 基线 97%」。建议确认散热环境一致后重新校准。")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
-                Button("重新校准") { model.resetCalibration() }
-                    .buttonStyle(ClearGlassButtonStyle(prominent: true))
-                    .font(.system(size: 13, weight: .semibold))
+                HStack(spacing: 10) {
+                    retestMenu
+                    Button("重新校准") { model.resetCalibration() }
+                        .buttonStyle(ClearGlassButtonStyle(prominent: true))
+                        .font(.system(size: 13, weight: .semibold))
+                }
             }
         }
+    }
+
+    private var retestMenu: some View {
+        let nearLimit = session.nearLimitModes
+        return Menu("复测一轮") {
+            ForEach(session.results) { entry in
+                let title = nearLimit.contains(entry.mode) ? "\(entry.mode.name) · 接近门槛" : entry.mode.name
+                Button(title) { Task { await model.prepareCalibrationRetest(entry.mode) } }
+            }
+        }
+        .fixedSize()
+        .disabled(model.busy || model.destructiveState)
+        .help("复测成功后更新该轮结果，其他轮次保持有效。")
     }
 
     private var cancelledStage: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("校准已结束")
                 .font(.system(size: 18, weight: .semibold, design: .rounded))
-            Text("可以重新开始三轮校准。")
+            Text("可以重新选择校准范围并开始采样。")
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
             Button("重新校准") { model.resetCalibration() }
@@ -569,7 +607,7 @@ struct CalibrationView: View {
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow {
                     Text("模式")
-                    Text("CPU 温度 P95")
+                    Text("热点 P95")
                     Text("平均转速")
                     Text("完成量")
                     Text("评估")
@@ -602,7 +640,7 @@ struct CalibrationView: View {
         unitSuffix: String
     ) -> some View {
         let isRecommended = session.stage == .summary && entry.mode == recommendedMode
-        let tempPass = entry.p95 <= 85
+        let tempPass = entry.p95 <= TrialResult.maximumCPUP95
         let throughputRatio = baseline.map { entry.throughput / $0.throughput }
         let qualifies = baseline.map { entry.qualifies(relativeTo: $0) } ?? false
         let rpmDelta = baseline.map { Int((entry.averageRPM - $0.averageRPM).rounded()) }
@@ -623,13 +661,21 @@ struct CalibrationView: View {
                 }
             }
 
-            HStack(spacing: 4) {
-                Image(systemName: tempPass ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(tempPass ? PilotTheme.nominalGreen : PilotTheme.warningAmber)
-                Text("\(entry.p95.formatted(.number.precision(.fractionLength(1)))) °C")
-                    .font(.system(size: 13, design: .rounded))
-                    .monospacedDigit()
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Image(systemName: tempPass ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(tempPass ? PilotTheme.nominalGreen : PilotTheme.warningAmber)
+                    Text("CPU \(entry.p95.formatted(.number.precision(.fractionLength(1)))) °C")
+                        .font(.system(size: 13, design: .rounded))
+                        .monospacedDigit()
+                }
+                if let gpu = entry.gpuP95 {
+                    Text("GPU \(gpu.formatted(.number.precision(.fractionLength(1)))) °C")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
             }
 
             HStack(spacing: 4) {
@@ -651,7 +697,7 @@ struct CalibrationView: View {
                 if entry.mode != .system, let throughputRatio {
                     Text("(\((throughputRatio * 100).formatted(.number.precision(.fractionLength(0))))%)")
                         .font(.system(size: 11, design: .rounded))
-                        .foregroundStyle(throughputRatio >= 0.97 ? Color.secondary : PilotTheme.warningAmber)
+                        .foregroundStyle(throughputRatio >= TrialResult.minimumThroughputRatio ? Color.secondary : PilotTheme.warningAmber)
                         .monospacedDigit()
                 }
             }
