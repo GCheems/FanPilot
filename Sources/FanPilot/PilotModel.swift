@@ -18,6 +18,7 @@ final class PilotModel {
     private static let externalManualPrompt = "检测到外部手动模式，请先用原控制工具切回系统自动。"
     private static let controllerPrompt = "请先退出 Macs Fan Control 或其他正在运行的风扇工具。"
     private static let waitingForProbePrompt = "温度降到 \(Int(FanReading.maximumProbeTemperature)) °C 或以下、转速回落后，将自动自检并开启自适应。"
+    private static let adaptiveRetryDelays: [TimeInterval] = [5, 15, 30]
 
     private(set) var sample: Telemetry?
     private(set) var history: [Telemetry] = []
@@ -44,6 +45,7 @@ final class PilotModel {
     @ObservationIgnored private let daemon: any HelperRegistration
     @ObservationIgnored private let detectController: @MainActor () -> Bool
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let uptime: @MainActor () -> TimeInterval
     @ObservationIgnored private var monitorTask: Task<Void, Never>?
     @ObservationIgnored private var monitorSleep: Task<Void, Never>?
     @ObservationIgnored private var pollRevision: UInt64 = 0
@@ -72,18 +74,21 @@ final class PilotModel {
         var recommendedProfile: Profile?
         var waitsForProbe = false
         var retryAt: TimeInterval = -.infinity
+        var retryCount = 0
     }
 
     init(
         helper: any FanHelperClient = HelperClient(),
         daemon: any HelperRegistration = SMAppService.daemon(plistName: HelperTrust.daemonPlist),
         detectController: @escaping @MainActor () -> Bool = { PilotModel.externalControllerRunning() },
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.helper = helper
         self.daemon = daemon
         self.detectController = detectController
         self.defaults = defaults
+        self.uptime = uptime
         if let configured = defaults.string(forKey: "selectedProfile"),
            let previous = Profile(rawValue: configured) {
             profile = previous
@@ -432,15 +437,14 @@ final class PilotModel {
         message = "已应用校准推荐：系统自动"
     }
 
-    func activatePendingAdaptiveIfReady(now: TimeInterval = ProcessInfo.processInfo.systemUptime) async {
+    func activatePendingAdaptiveIfReady() async {
         guard let pending = pendingAdaptive, approval == .enabled, canRequestControl, !isAsleep,
-              now >= pending.retryAt, let reading = automaticControlReading,
+              uptime() >= pending.retryAt, let reading = automaticControlReading,
               !pending.waitsForProbe || reading.fan.canRunProbe(at: reading.temperature) else { return }
 
         pendingAdaptive = nil
         let recommended = pending.recommendedProfile
-        await prepareControl(.adaptive(recommended ?? profile, recommended: recommended != nil),
-                             retrying: pending, now: now)
+        await prepareControl(.adaptive(recommended ?? profile, recommended: recommended != nil), retrying: pending)
     }
 
     private var automaticControlReading: (temperature: Double, fan: FanReading)? {
@@ -457,10 +461,7 @@ final class PilotModel {
         return true
     }
 
-    private func prepareControl(
-        _ purpose: ProbePurpose, retrying pending: PendingAdaptive? = nil,
-        now: TimeInterval = ProcessInfo.processInfo.systemUptime
-    ) async {
+    private func prepareControl(_ purpose: ProbePurpose, retrying pending: PendingAdaptive? = nil) async {
         guard canRequestControl, !isAsleep, status.phase != .probing else { return }
         if controllerDetected {
             message = Self.controllerPrompt
@@ -507,8 +508,9 @@ final class PilotModel {
                 session = true
             } else {
                 message = "暂时无法连接风扇辅助进程，请稍后重试。"
-                if var pending {
-                    pending.retryAt = now + 5
+                if var pending, pending.retryCount < Self.adaptiveRetryDelays.count {
+                    pending.retryAt = uptime() + Self.adaptiveRetryDelays[pending.retryCount]
+                    pending.retryCount += 1
                     pendingAdaptive = pending
                 }
             }

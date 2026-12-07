@@ -390,10 +390,8 @@ final class FanService: @unchecked Sendable {
         ownership = next
         let delta = abs(boundedRPM - fan.actual)
         let timeout = max(8.0, min(16.0, 6.0 + delta / 350.0))
-        let previousDeadline = verification?.deadline
-        let deadline = boundedRPM == bounds.maximum
-            ? max(previousDeadline ?? 0, now + timeout)
-            : (previousDeadline ?? now + timeout)
+        // Another target during verification requires fresh fan motion or an emergency.
+        let deadline = max(verification?.deadline ?? 0, now + timeout)
         verification = TargetVerification(deadline: deadline, initialRPM: fan.actual)
         logger.info("Verified target \(boundedRPM, privacy: .public) RPM.")
     }

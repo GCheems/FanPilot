@@ -23,6 +23,7 @@ struct MonitorView: View {
 
     private var displayedSample: Telemetry? { monitorVisible == false ? hiddenSample : model.sample }
     private var unavailableText: String { displayedSample == nil ? "等待读数" : "不可用" }
+    private var badgeModeText: String { model.status.phase.isAdaptiveControl ? "自适应" : model.modeText }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -62,7 +63,7 @@ struct MonitorView: View {
     private func updateVisibility(_ visible: Bool) {
         if !visible && monitorVisible != false {
             hiddenSample = model.sample
-            hiddenModeText = model.sample == nil ? nil : model.modeText
+            hiddenModeText = model.sample == nil ? nil : badgeModeText
         }
         monitorVisible = visible
         model.setMonitorVisible(visible, id: monitorID)
@@ -97,7 +98,7 @@ struct MonitorView: View {
                 HStack(spacing: 8) {
                     StatusCapsule(
                         text: model.destructiveState || monitorVisible != false
-                            ? (displayedSample == nil && model.status.phase == .automatic ? "等待读取风扇状态" : model.modeText)
+                            ? (displayedSample == nil && model.status.phase == .automatic ? "等待读取风扇状态" : badgeModeText)
                             : (hiddenModeText ?? "等待读取风扇状态"),
                         tint: statusTint
                     )
@@ -357,6 +358,10 @@ struct MonitorView: View {
                     }
                 }
             ) { option, highlighted in
+                let title: LocalizedStringKey = switch option {
+                case .automatic: "系统自动"
+                case .adaptive: model.status.phase == .probing ? "正在自检…" : "FanPilot 自适应控制"
+                }
                 HStack(spacing: 6) {
                     Image(systemName: option == .automatic ? "applelogo" : "waveform.path.ecg")
                         .font(.system(size: 12, weight: .semibold))
@@ -365,7 +370,7 @@ struct MonitorView: View {
                                 ? (model.status.phase == .probing ? PilotTheme.warningAmber : Color.accentColor)
                                 : (highlighted ? Color.primary : Color.secondary)
                         )
-                    Text(option == .automatic ? "系统自动" : (model.status.phase == .probing ? "正在自检…" : "自适应控制"))
+                    Text(title)
                         .font(.system(size: 13, weight: highlighted ? .semibold : .medium))
                         .foregroundStyle(highlighted ? .primary : .secondary)
                 }

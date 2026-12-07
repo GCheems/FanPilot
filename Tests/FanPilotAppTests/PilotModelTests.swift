@@ -49,19 +49,54 @@ struct PilotModelTests {
     }
 
     @Test func failedStatusAtLaunchNeverSendsProbeAndCanRetry() async {
+        let uptime = UptimeStub()
         let helper = HelperStub([nil, HelperStatus(.automatic, verified: true), HelperStatus(.armed)])
-        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        let model = makeModel(helper: helper, daemon: RegistrationStub(), uptime: { uptime.now })
         await model.processSample(reading(), now: 0)
-        await model.activatePendingAdaptiveIfReady(now: 0)
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands == [.status])
         #expect(model.status.phase == .automatic)
         #expect(!model.destructiveState)
         #expect(!model.activeMessage.isEmpty)
 
-        await model.activatePendingAdaptiveIfReady(now: 4)
+        uptime.now = 4
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands == [.status])
-        await model.activatePendingAdaptiveIfReady(now: 6)
+        uptime.now = 5
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands == [.status, .status, .start])
+        #expect(model.status.phase == .armed)
+    }
+
+    @Test func adaptiveStatusTimeoutsBackOffFromCompletionAndStopUntilManualRetry() async {
+        let uptime = UptimeStub()
+        let helper = HelperStub([nil, nil, nil, nil, HelperStatus(.automatic, verified: true), HelperStatus(.armed)]) {
+            if $0 == .status { uptime.now += 4 }
+        }
+        let model = makeModel(helper: helper, daemon: RegistrationStub(), uptime: { uptime.now })
+        await model.processSample(reading(), now: 0)
+        await model.activatePendingAdaptiveIfReady()
+        #expect(helper.commands == [.status])
+
+        for (index, retryAt) in [9.0, 28.0, 62.0].enumerated() {
+            uptime.now = retryAt - 0.1
+            await model.activatePendingAdaptiveIfReady()
+            #expect(helper.commands == Array(repeating: .status, count: index + 1))
+            #expect(model.canRequestControl)
+
+            uptime.now = retryAt
+            await model.activatePendingAdaptiveIfReady()
+            #expect(helper.commands == Array(repeating: .status, count: index + 2))
+        }
+
+        uptime.now = 120
+        await model.activatePendingAdaptiveIfReady()
+        #expect(helper.commands == [.status, .status, .status, .status])
+        #expect(model.canRequestControl)
+        #expect(model.activeMessage == "暂时无法连接风扇辅助进程，请稍后重试。")
+
+        await model.enableAdaptive()
+        #expect(helper.commands == [.status, .status, .status, .status, .status, .start])
         #expect(model.status.phase == .armed)
     }
 
@@ -75,13 +110,13 @@ struct PilotModelTests {
         #expect(model.status.phase == .automatic)
 
         await model.processSample(reading(cpu: 70.1), now: 2)
-        await model.activatePendingAdaptiveIfReady(now: 2)
+        await model.activatePendingAdaptiveIfReady()
         await model.processSample(reading(cpu: 70, speed: 1601), now: 4)
-        await model.activatePendingAdaptiveIfReady(now: 4)
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands == [.status])
 
         await model.processSample(reading(cpu: 70, speed: 1600), now: 6)
-        await model.activatePendingAdaptiveIfReady(now: 6)
+        await model.activatePendingAdaptiveIfReady()
         #expect(model.status.phase == .probing)
         await model.processSample(reading(cpu: 69), now: 8)
         #expect(model.status.phase == .armed)
@@ -98,7 +133,7 @@ struct PilotModelTests {
 
         model.cancelPendingAdaptive()
         await model.processSample(reading(cpu: 69), now: 2)
-        await model.activatePendingAdaptiveIfReady(now: 2)
+        await model.activatePendingAdaptiveIfReady()
         #expect(helper.commands == [.status])
         #expect(!model.isWaitingForAdaptive)
         #expect(model.activeMessage.isEmpty)
@@ -115,12 +150,12 @@ struct PilotModelTests {
         await model.processSample(reading(cpu: 70), now: 0)
         await model.enableAdaptive()
         await model.processSample(reading(cpu: 70.1), now: 2)
-        await model.activatePendingAdaptiveIfReady(now: 2)
+        await model.activatePendingAdaptiveIfReady()
         #expect(model.isWaitingForAdaptive)
         #expect(helper.commands == (beforeProbe ? [.status, .probe] : [.status, .probe, .status]))
 
         await model.processSample(reading(cpu: 69), now: 4)
-        await model.activatePendingAdaptiveIfReady(now: 4)
+        await model.activatePendingAdaptiveIfReady()
         await model.processSample(reading(cpu: 69), now: 6)
         #expect(model.status.phase == .armed)
         #expect(!model.isWaitingForAdaptive)
@@ -377,10 +412,13 @@ struct PilotModelTests {
         #expect(defaults.string(forKey: "selectedProfile") == nil)
     }
 
-    private func makeModel(helper: HelperStub, daemon: RegistrationStub,
-                           detectController: @escaping @MainActor () -> Bool = { false }) -> PilotModel {
+    private func makeModel(
+        helper: HelperStub, daemon: RegistrationStub,
+        detectController: @escaping @MainActor () -> Bool = { false },
+        uptime: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) -> PilotModel {
         PilotModel(helper: helper, daemon: daemon, detectController: detectController,
-                   defaults: UserDefaults(suiteName: "FanPilotTests.\(UUID().uuidString)")!)
+                   defaults: UserDefaults(suiteName: "FanPilotTests.\(UUID().uuidString)")!, uptime: uptime)
     }
 
     private func reading(cpu: Double = 52, speed: Double = 1000, cpuKeys: Int = 12) -> Telemetry {
@@ -393,16 +431,26 @@ struct PilotModelTests {
 }
 
 @MainActor
+private final class UptimeStub {
+    var now: TimeInterval = 0
+}
+
+@MainActor
 private final class HelperStub: FanHelperClient {
     private var replies: [HelperStatus?]
+    private let onRequest: @MainActor (HelperCommand) -> Void
     private(set) var commands: [HelperCommand] = []
     private(set) var profiles: [Profile] = []
 
-    init(_ replies: [HelperStatus?]) { self.replies = replies }
+    init(_ replies: [HelperStatus?], onRequest: @escaping @MainActor (HelperCommand) -> Void = { _ in }) {
+        self.replies = replies
+        self.onRequest = onRequest
+    }
 
     func request(_ command: HelperCommand, profile: Profile) async -> HelperStatus? {
         commands.append(command)
         profiles.append(profile)
+        onRequest(command)
         return replies.isEmpty ? nil : replies.removeFirst()
     }
 

@@ -130,7 +130,7 @@ struct FanServiceTests {
         #expect(hardware.fanMode() == mode)
     }
 
-    @Test func raisingTargetsRequiresFreshMotionAndKeepsTheOriginalVerificationDeadline() throws {
+    @Test func raisingTargetsRequiresFreshMotionAndTimesOutAfterTheLastRaise() throws {
         let fixture = ServiceFixture()
         try fixture.arm()
         fixture.hardware.setTemperatures(cpu: 94, gpuKeys: 2)
@@ -141,14 +141,34 @@ struct FanServiceTests {
         fixture.hardware.setActual(1100)
         #expect(fixture.tick(at: 9).requestedRPM == 2200)
         #expect(fixture.tick(at: 11).requestedRPM == 2200)
-        #expect(fixture.tick(at: 13).phase == .controlling)
-        let stopped = fixture.tick(at: 15)
+        #expect(fixture.tick(at: 15).requestedRPM == 2200)
+        #expect(fixture.tick(at: 17).phase == .controlling)
+        let stopped = fixture.tick(at: 19)
         #expect(stopped.phase == .blocked)
         #expect(stopped.message.contains("实测转速未跟随目标"))
         #expect(fixture.hardware.fanMode() == 0)
     }
 
-    @Test func emergencyTemperatureCanRequestMaximumWhileVerifying() throws {
+    @Test func healthyFanCanFinishAContinuousRampBeyondTheFirstDeadline() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setTemperatures(cpu: 94, gpuKeys: 2)
+        _ = fixture.tick(at: 3)
+        _ = fixture.tick(at: 5)
+
+        let samples: [(time: TimeInterval, actual: Double, target: Double)] = [
+            (7, 1000, 1600), (9, 1200, 2200), (11, 1650, 2800), (13, 2200, 3400),
+            (15, 2750, 3900), (17, 3400, 3900), (19, 3800, 3900), (25, 3900, 3900)
+        ]
+        for (time, actual, target) in samples {
+            fixture.hardware.setActual(actual)
+            let reply = fixture.tick(at: time)
+            #expect(reply.phase == .controlling)
+            #expect(reply.requestedRPM == target)
+        }
+    }
+
+    @Test func emergencyTemperatureCanRequestMaximumWhileVerifyingAndStillTimesOutIfStalled() throws {
         let fixture = ServiceFixture()
         try fixture.arm()
         fixture.hardware.setTemperatures(cpu: 94, gpuKeys: 2)
@@ -158,6 +178,12 @@ struct FanServiceTests {
         #expect(fixture.tick(at: 7).requestedRPM == 1600)
         fixture.hardware.setTemperatures(cpu: 97, gpuKeys: 2)
         #expect(fixture.tick(at: 9).requestedRPM == 4900)
+        #expect(fixture.tick(at: 15).phase == .controlling)
+        #expect(fixture.tick(at: 23).phase == .controlling)
+        let stopped = fixture.tick(at: 25)
+        #expect(stopped.phase == .blocked)
+        #expect(stopped.message.contains("实测转速未跟随目标"))
+        #expect(fixture.hardware.fanMode() == 0)
     }
 
     @Test func failedTargetWriteRestoresAutomaticUsingThePendingRecord() throws {
