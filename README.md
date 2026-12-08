@@ -1,6 +1,34 @@
 # FanPilot
 
-FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。主动控制适配 Mac mini M4（`Mac16,10`）和 macOS 27.2.1（`26B131`）。均衡曲线在 80 °C 时的参考转速为 2,100 RPM。后台授权和风扇自检通过后，应用按保存的控制模式启动。
+FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。它显示 CPU 和 GPU 热点、CPU 使用率、实际和目标转速，并提供静音、均衡、狂暴三档自适应曲线和本机校准。
+
+[FanPilot 1.0 源码发布](https://github.com/GCheems/FanPilot/releases/tag/v1.0) · [实机验收记录](ACCEPTANCE.md) · [MIT 许可证](LICENSE)
+
+## 支持范围
+
+| 功能 | FanPilot 1.0 支持范围 |
+| --- | --- |
+| 最低系统版本 | macOS 27.0 |
+| 主动调速和校准 | Mac mini M4（`Mac16,10`）且系统为 macOS 27.2.1（`26B131`） |
+| 只读监测 | 同机型上可读取 CPU 和 GPU 热点。其他带风扇的 Mac 会显示能读取的风扇数据，传感器覆盖随硬件和系统版本而异。 |
+
+主动控制涉及系统管理控制器（SMC）和需授权的后台辅助进程。系统版本或构建号发生变化时，FanPilot 会切换到只读监测。均衡档在 80 °C 时的参考转速为 2,100 RPM。
+
+## 从源码构建
+
+使用 Xcode 27 或更新版本，并在钥匙串中准备有效的 Apple Development 签名证书。在 Xcode 的账户设置中登录 Apple 账号后，可从团队的证书管理界面创建证书。
+
+```sh
+git clone --branch v1.0 https://github.com/GCheems/FanPilot.git
+cd FanPilot
+./Packaging/swiftpm.sh test
+./Packaging/build-app.sh
+./dist/FanPilot.app/Contents/MacOS/FanPilot --inspect
+```
+
+打包脚本使用同一团队的证书签名应用及辅助进程。默认选择钥匙串中的第一个有效 Apple Development 证书。若有多个证书，可用 `security find-identity -v -p codesigning` 查看身份，再通过 `FANPILOT_SIGNING_IDENTITY` 指定其完整名称或指纹。构建缓存写入 `.build`，可安装的应用写入 `dist/FanPilot.app`。
+
+`--inspect` 仅执行本机硬件读取，输出温度、各组温度键覆盖数、转速和硬件匹配状态。
 
 ## 安装和使用
 
@@ -23,22 +51,10 @@ FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。主动控制适�
 
 向导对比末三分钟的 CPU 和 GPU 热点 P95、平均实际转速和任务完成量。在 CPU P95 不高于 85 °C、吞吐达到系统自动基线 97% 的候选中，推荐平均转速最低的一轮。临近门槛时可复测单轮，确认「应用推荐」后生效。不同任务、室温和摆放方式可能需要分别校准。
 
-## 构建与验证
-
-使用 Xcode 27 或 Swift 6.2 及以上工具链。双击 `Package.swift` 可在 Xcode 打开源码。打包脚本优先使用 `FANPILOT_SIGNING_IDENTITY` 指定的证书，否则使用钥匙串中的第一个有效 Apple Development 证书，并使用同一团队签名应用和辅助进程。
-
-构建和测试脚本将 SwiftPM 缓存及编译临时文件写入项目的 `.build`，打包产物写入 `dist`。在 Atlas 上打开并构建这份工程时，这些目录都位于 Atlas。
-
-```sh
-./Packaging/swiftpm.sh test
-./Packaging/build-app.sh
-./dist/FanPilot.app/Contents/MacOS/FanPilot --inspect
-```
-
-`--inspect` 直接输出实时温度、各组温度键覆盖数、转速和硬件匹配状态。该命令只读取硬件。带风扇的其他 Mac 会显示可以读取的风扇数据，支持范围之外的传感器显示「不可用」。
-
 ## 卸载
 
 先切回「系统自动」并确认菜单栏状态。打开「更多操作」，选择「移除后台授权」，然后退出 FanPilot，把应用移到废纸篓。辅助进程的恢复日志使用系统的统一日志，分类为 `com.fanpilot.local`。需要重新验证时，可以再次安装并完成首次自检。
 
-实机与自动测试的验收结果见 [验收记录](ACCEPTANCE.md)。
+## 反馈
+
+请附上 Mac 机型、macOS 版本与构建号、复现步骤，以及相关的 `--inspect` 输出或统一日志。提交前可检查日志中是否含有个人信息。 [GitHub Issues](https://github.com/GCheems/FanPilot/issues)
