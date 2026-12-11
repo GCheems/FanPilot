@@ -2,19 +2,22 @@
 
 [简体中文](README.md) · English
 
-FanPilot is a macOS menu bar app for temperature monitoring and fan control. It shows CPU and GPU hotspot temperatures, CPU usage, and actual and target fan speeds. It includes three adaptive profiles, Quiet, Balanced, and Max Cooling, plus a calibration wizard.
+FanPilot is a macOS menu bar app for hardware monitoring and fan control. It shows CPU usage and available temperature and fan readings. On compatible hardware, it offers three adaptive profiles, Quiet, Balanced, and Max Cooling, plus a calibration wizard.
 
 [Source releases](https://github.com/GCheems/FanPilot/releases) · [Hardware test results (Chinese)](docs/ACCEPTANCE.md) · [Contributing (Chinese)](CONTRIBUTING.md) · [MIT License](LICENSE)
 
-## Compatibility
+## System requirements and compatibility
 
-| Feature | Requirements |
+FanPilot requires macOS 27.0 or later. Hardware testing to date has been on a Mac mini with M4 (`Mac16,10`).
+
+| Feature | Availability in the current version |
 | --- | --- |
-| Minimum system version | macOS 27.0 |
-| Adaptive fan control and calibration | Mac mini with M4 (`Mac16,10`) running macOS 27.2.1, build `26B131` |
-| Read-only monitoring | CPU and GPU hotspot readings are available on that Mac mini. On other Macs with fans, FanPilot displays the fan data it can read. Sensor availability varies by hardware and macOS version. |
+| CPU usage | CPU usage sampling in the monitor is available across Mac models. |
+| Fan monitoring | On Macs with fans, FanPilot displays available data for the first fan when the SMC provides compatible readings. |
+| CPU and GPU hotspots | The current temperature sensor keys are configured for the Mac mini with M4 (`Mac16,10`). |
+| Adaptive fan control and calibration | Enabled on the verified Mac mini with M4 (`Mac16,10`) running macOS 27.2.1, build `26B131`. FanPilot checks sensor and fan status before taking control. |
 
-Active fan control uses the System Management Controller (SMC) through a privileged helper that needs macOS approval. FanPilot enables active control only when the model, macOS version, and build match the table. Other configurations run in read-only mode.
+Active fan control uses the System Management Controller (SMC) through a privileged helper that needs macOS approval. Other configurations run in read-only mode. Use `--inspect` below to check which temperature and fan readings are available on your Mac.
 
 ## Build from source
 
@@ -52,11 +55,13 @@ The app interface is in Simplified Chinese. The steps below include the labels y
 3. Select **FanPilot 自适应控制** (Adaptive Control). If prompted, allow FanPilot in **System Settings → General → Login Items & Extensions**. FanPilot continues the request after approval. Select **取消等待** (Cancel Waiting) to cancel a pending start.
 4. Select **系统自动** (System Automatic) to return fan control to macOS. FanPilot remembers this choice after confirming the handoff. If prompted to confirm the handoff, select **重试确认系统自动** (Retry System Automatic Confirmation).
 
+Step 1 is enough for read-only monitoring. The remaining steps apply to adaptive control.
+
 If a self-test is required, FanPilot waits for actual and target fan speeds of 1,600 RPM or less, complete temperature readings, and nominal or fair system thermal pressure. The self-test requests at least 1,800 RPM and can request a higher speed based on the current profile and temperature. After the helper confirms the handoff back to macOS, adaptive control enters standby. macOS continues to control the fan during standby.
 
 ## Monitoring and adaptive control
 
-The menu bar shows the smoothed CPU temperature by default, with a color band based on the latest reading. The monitor shows current hotspot temperatures, CPU usage, actual and target fan speeds, and recent history. When adaptive control is active, it can also show the temperature the helper uses for fan control. FanPilot samples every 2 seconds while the monitor is visible and every 4 seconds when only the menu bar is visible and neither adaptive control nor calibration is running. Adaptive control uses fresh readings from the helper when available.
+When CPU temperature readings are available, the menu bar shows the smoothed CPU temperature by default, with a color band based on the latest reading. The monitor shows current hotspot temperatures, CPU usage, actual and target fan speeds, and recent history. When adaptive control is active, it can also show the temperature the helper uses for fan control. FanPilot samples every 2 seconds while the monitor is visible and every 4 seconds when only the menu bar is visible and neither adaptive control nor calibration is running. Adaptive control uses fresh readings from the helper when available.
 
 ### Fan profiles
 
