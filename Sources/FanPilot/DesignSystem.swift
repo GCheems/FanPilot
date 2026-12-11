@@ -157,6 +157,7 @@ struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
     var height: CGFloat = 34
     var inset: CGFloat = 3
     var isOptionDisabled: (Option) -> Bool = { _ in false }
+    var allowsReselect: (Option) -> Bool = { _ in false }
     let onSelect: (Option) -> Void
     @ViewBuilder let label: (Option, Bool) -> LabelContent
 
@@ -314,7 +315,7 @@ struct LiquidGlassSlider<Option: Hashable, LabelContent: View>: View {
     }
 
     private func select(_ option: Option) {
-        guard isEnabled, !isOptionDisabled(option), option != selection else { return }
+        guard isEnabled, !isOptionDisabled(option), option != selection || allowsReselect(option) else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         onSelect(option)
     }

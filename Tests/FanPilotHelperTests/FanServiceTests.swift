@@ -97,7 +97,42 @@ struct FanServiceTests {
         #expect(holding.message.contains("GPU 温度读数不足"))
         let stopped = fixture.tick(at: 11)
         #expect(stopped.phase == .blocked)
-        #expect(stopped.message == "GPU 温度读数持续不完整，风扇已交还 macOS")
+        #expect(stopped.message == "GPU 温度读数持续不完整，已结束控制")
+        #expect(stopped.automaticConfirmed == true)
+        #expect(stopped.adaptiveConditionsPending == true)
+        #expect(fixture.hardware.fanMode() == 0)
+        #expect(try fixture.journal.load() == nil)
+        #expect(fixture.request(.stop).automaticConfirmed == true)
+        let status = fixture.request(.status)
+        #expect(status.phase == .automatic)
+        #expect(status.adaptiveConditionsPending != true)
+    }
+
+    @Test func defersAdaptiveWhenARequiredTemperatureReadingTemporarilyFails() throws {
+        let fixture = ServiceFixture()
+        try #require(fixture.request(.probe).phase == .probing)
+        try #require(fixture.tick(at: 1).verified)
+        fixture.hardware.setTemperatures(cpu: 52, gpuKeys: 1)
+        let deferred = fixture.request(.start)
+        #expect(deferred.phase == .blocked)
+        #expect(deferred.adaptiveConditionsPending == true)
+        #expect(fixture.hardware.fanMode() == 0)
+        #expect(try fixture.journal.load() == nil)
+
+        fixture.hardware.setTemperatures(cpu: 52, gpuKeys: 2)
+        #expect(fixture.request(.start).phase == .armed)
+    }
+
+    @Test func emergencyLeavesAnAlreadyMaxedAutomaticFanWithMacOS() throws {
+        let fixture = ServiceFixture()
+        try fixture.arm()
+        fixture.hardware.setActual(4900)
+        fixture.hardware.setTemperatures(cpu: 97, gpuKeys: 2)
+
+        let result = fixture.tick(at: 3)
+        #expect(result.phase == .armed)
+        #expect(result.snapshot?.controlTemperature == 97)
+        #expect(result.requestedRPM == nil)
         #expect(fixture.hardware.fanMode() == 0)
         #expect(try fixture.journal.load() == nil)
     }

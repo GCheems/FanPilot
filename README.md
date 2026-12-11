@@ -6,7 +6,7 @@ FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。它显示 CPU �
 
 ## 支持范围
 
-| 功能 | FanPilot 1.0 支持范围 |
+| 功能 | FanPilot 支持范围 |
 | --- | --- |
 | 最低系统版本 | macOS 27.0 |
 | 主动调速和校准 | Mac mini M4（`Mac16,10`）且系统为 macOS 27.2.1（`26B131`） |
@@ -19,7 +19,7 @@ FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。它显示 CPU �
 使用 Xcode 27 或更新版本，并在钥匙串中准备有效的 Apple Development 签名证书。在 Xcode 的账户设置中登录 Apple 账号后，可从团队的证书管理界面创建证书。
 
 ```sh
-git clone --branch v1.0 https://github.com/GCheems/FanPilot.git
+git clone https://github.com/GCheems/FanPilot.git
 cd FanPilot
 ./Packaging/swiftpm.sh test
 ./Packaging/build-app.sh
@@ -40,6 +40,8 @@ cd FanPilot
 监控面板可见时每 2 秒更新读数。仅显示菜单栏且未进行调速或校准时，温度和转速历史每 4 秒采样一次。自适应时优先复用 Helper 的新鲜读数，其他情况下由应用直接采样。
 
 温度键读取失败时会补读一次。只有一个键暂时缺读且 CPU 和 GPU 都还有有效读数时，自适应最多从上次完整采样起保留 15 秒，期间允许已接管的风扇升速，暂缓降速。整组或多个键持续缺读超过 5 秒时结束自适应并交还 macOS。此时若仍有热点读数达到 97 °C，已接管的 Helper 会立即尝试交还。统一日志使用 `com.fanpilot.local` 子系统，`temperature` 类别记录缺读，`fan` 类别记录调速原因、温度和转速。
+
+因暂时缺读或热压力退出自适应后，FanPilot 会先确认风扇已交还 macOS，再等完整温度和转速读数、允许的系统热压力及系统自动模式连续稳定至少 8 秒，才重新开启自适应。睡眠唤醒后同样检查这些条件。点击「取消等待」可取消本次重试，点击「系统自动」还会记住该模式。退出应用时若无法确认已交还风扇，应用会保留恢复界面。
 
 自适应以 CPU 和 GPU 较高的热点为输入，正常情况采用 8 秒指数平滑。已接管且原始热点低于 90 °C 时，100–200 RPM 的小幅升速需要连续两笔原始读数支持。达到高温保护阈值时直接走保护流程。
 

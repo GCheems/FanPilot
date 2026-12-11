@@ -8,7 +8,8 @@ import Testing
 @MainActor
 struct PilotModelTests {
     @Test func launchEnablesVerifiedAdaptiveControlOnlyOnce() async {
-        let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed), HelperStatus(.automatic)])
+        let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed),
+                                 HelperStatus(.automatic, automaticConfirmed: true)])
         let model = makeModel(helper: helper, daemon: RegistrationStub())
 
         await model.activatePendingAdaptiveIfReady()
@@ -45,6 +46,206 @@ struct PilotModelTests {
         #expect(model.status.phase == .probing)
         await model.processSample(reading(), now: 4)
         #expect(helper.commands == [.status, .status, .probe, .status, .start])
+        #expect(model.status.phase == .armed)
+    }
+
+    @Test(arguments: [false, true])
+    func explicitAdaptiveRequestSurvivesApprovalUnlessCancelled(cancelled: Bool) async {
+        let helper = HelperStub([HelperStatus(.automatic, verified: true), HelperStatus(.armed)])
+        let daemon = RegistrationStub(status: .requiresApproval)
+        let model = makeModel(helper: helper, daemon: daemon)
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+        #expect(model.isWaitingForAdaptive)
+        #expect(helper.commands.isEmpty)
+        if cancelled { model.cancelPendingAdaptive() }
+
+        daemon.status = .enabled
+        model.refreshApproval()
+        await model.processSample(reading(), now: 2)
+        await model.activatePendingAdaptiveIfReady()
+        #expect(helper.commands == (cancelled ? [] : [.status, .start]))
+        #expect(model.status.phase == (cancelled ? .automatic : .armed))
+    }
+
+    @Test func transientStartRejectionWaitsForConsecutiveFreshReadings() async {
+        let available = HelperStatus(.automatic, verified: true)
+        let deferred = HelperStatus(.blocked, "系统热压力较高。", verified: true, adaptiveConditionsPending: true)
+        let helper = HelperStub([available, deferred, available, HelperStatus(.armed)])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(), now: 0)
+        await model.activatePendingAdaptiveIfReady()
+        #expect(model.isWaitingForAdaptive)
+
+        for (time, cpuKeys) in [(2.0, 12), (6, 12), (10, 11), (14, 12), (24, 12), (28, 12)] {
+            await model.processSample(reading(cpuKeys: cpuKeys), now: time)
+            await model.activatePendingAdaptiveIfReady()
+            #expect(helper.commands == [.status, .start])
+        }
+        await model.processSample(reading(), now: 32)
+        await model.activatePendingAdaptiveIfReady()
+        #expect(helper.commands == [.status, .start, .status, .start])
+        #expect(model.status.phase == .armed)
+    }
+
+    enum HandoffSignal: CaseIterable {
+        case confirmed, connectionLost, unreadable
+    }
+
+    @Test(arguments: HandoffSignal.allCases)
+    func sensorOutageRestartsAdaptiveOnlyAfterConfirmedHandoffAndStableReadings(signal: HandoffSignal) async {
+        let available = HelperStatus(.automatic, verified: true, automaticConfirmed: true)
+        let held = HelperStatus(.blocked, "GPU 温度读数持续不完整，已结束控制", verified: true,
+                                automaticConfirmed: true, adaptiveConditionsPending: true)
+        let interruption: [HelperStatus?] = switch signal {
+        case .confirmed: []
+        case .connectionLost: [nil]
+        case .unreadable: [HelperStatus(.blocked, automaticConfirmed: false, adaptiveConditionsPending: true)]
+        }
+        let helper = HelperStub([available, HelperStatus(.controlling)] + interruption
+                                 + [held, available, HelperStatus(.armed)])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+        if !interruption.isEmpty {
+            await model.processSample(reading(gpuKeys: 1), now: 2)
+            #expect(model.destructiveState)
+            #expect(!model.isWaitingForAdaptive)
+        }
+        await model.processSample(reading(gpuKeys: 1), now: 4)
+        #expect(!model.destructiveState)
+        #expect(model.isWaitingForAdaptive)
+        #expect(model.activeMessage.contains("GPU"))
+
+        let beforeRetry = helper.commands
+        for (time, temperature) in [(8.0, 97.0), (12, 58), (16, 58)] {
+            await model.processSample(reading(cpu: temperature), now: time)
+            await model.activatePendingAdaptiveIfReady()
+            #expect(helper.commands == beforeRetry)
+        }
+        await model.processSample(reading(), now: 20)
+        await model.activatePendingAdaptiveIfReady()
+        #expect(helper.commands == beforeRetry + [.status, .start])
+        #expect(model.status.phase == .armed)
+        #expect(!model.isWaitingForAdaptive)
+    }
+
+    @Test func systemAutomaticCancelsADeferredRestartAndPersistsSelection() async throws {
+        let domain = "FanPilotTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let available = HelperStatus(.automatic, verified: true, automaticConfirmed: true)
+        let stopped = HelperStatus(.blocked, automaticConfirmed: true, adaptiveConditionsPending: true)
+        let helper = HelperStub([available, HelperStatus(.armed), stopped, available])
+        let model = PilotModel(helper: helper, daemon: RegistrationStub(), detectController: { false }, defaults: defaults)
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+        await model.processSample(reading(gpuKeys: 1), now: 2)
+        #expect(model.isWaitingForAdaptive)
+
+        await model.selectSystemAutomatic()
+        for time in [4.0, 8, 12, 16] {
+            await model.processSample(reading(), now: time)
+            await model.activatePendingAdaptiveIfReady()
+        }
+        #expect(helper.commands == [.status, .start, .status, .stop])
+        #expect(!model.isWaitingForAdaptive)
+        #expect(defaults.bool(forKey: "startupUsesSystemAutomatic"))
+    }
+
+    @Test(arguments: [nil, HelperStatus(.recovery), HelperStatus(.automatic)] as [HelperStatus?])
+    func quittingKeepsRecoveryAvailableUntilAutomaticModeIsConfirmed(failure: HelperStatus?) async {
+        let confirmed = HelperStatus(.automatic, verified: true, automaticConfirmed: true)
+        let helper = HelperStub([confirmed, HelperStatus(.controlling), failure, confirmed])
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+
+        #expect(await !model.prepareToQuit())
+        #expect(model.destructiveState)
+        #expect(helper.closeCount == 0)
+        #expect(await model.prepareToQuit())
+        #expect(!model.destructiveState)
+        #expect(helper.commands == [.status, .start, .stop, .stop])
+    }
+
+    @Test func quittingConfirmsAutomaticModeWhenAnAdaptiveStartIsStillInFlight() async {
+        let (started, startNotice) = AsyncStream<Void>.makeStream()
+        let (proceed, releaseReply) = AsyncStream<Void>.makeStream()
+        let automatic = HelperStatus(.automatic, verified: true, automaticConfirmed: true)
+        let helper = HelperStub([automatic, HelperStatus(.armed), automatic]) { command in
+            if command == .start {
+                startNotice.yield()
+                for await _ in proceed { break }
+            }
+        }
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        await model.processSample(reading(), now: 0)
+        let starting = Task { await model.enableAdaptive() }
+        var events = started.makeAsyncIterator()
+        _ = await events.next()
+
+        #expect(await model.prepareToQuit())
+        releaseReply.finish()
+        startNotice.finish()
+        await starting.value
+        #expect(model.status.phase == .automatic)
+        #expect(helper.commands == [.status, .start, .stop])
+    }
+
+    @Test(arguments: [false, true])
+    func closingCalibrationStopsItsProbeEvenBeforeTheReply(isInFlight: Bool) async {
+        let (started, startNotice) = AsyncStream<Void>.makeStream()
+        let (proceed, releaseReply) = AsyncStream<Void>.makeStream()
+        let stopped = HelperStatus(.automatic, automaticConfirmed: true)
+        let helper = HelperStub([HelperStatus(.automatic), HelperStatus(.probing), stopped]) { command in
+            if command == .probe && isInFlight {
+                startNotice.yield()
+                for await _ in proceed { break }
+            }
+        }
+        let model = makeModel(helper: helper, daemon: RegistrationStub())
+        model.setCalibrationVisible(true)
+        await model.processSample(reading(), now: 0)
+        let calibration = Task { await model.prepareCalibration() }
+        if isInFlight {
+            var events = started.makeAsyncIterator()
+            _ = await events.next()
+        } else {
+            await calibration.value
+            #expect(model.status.phase == .probing)
+        }
+        await model.closeCalibrationWindow()
+        releaseReply.finish()
+        startNotice.finish()
+        await calibration.value
+
+        #expect(helper.commands == [.status, .probe, .stop])
+        #expect(model.status.phase == .automatic)
+        #expect(model.calibration.stage == .ready)
+    }
+
+    @Test func wakeRestoresAdaptiveOnlyAfterConfirmingAutomaticAndResampling() async {
+        let confirmed = HelperStatus(.automatic, verified: true, automaticConfirmed: true)
+        let helper = HelperStub([confirmed, HelperStatus(.controlling), nil, confirmed, confirmed, HelperStatus(.armed)])
+        let model = makeModel(helper: helper, daemon: RegistrationStub(), uptime: { 0 })
+        await model.processSample(reading(), now: 0)
+        await model.enableAdaptive()
+
+        await model.suspendForSleep()
+        #expect(model.destructiveState)
+        await model.activatePendingAdaptiveIfReady()
+        #expect(helper.commands == [.status, .start, .stop])
+
+        await model.resumeAfterWake()
+        for time in [20.0, 24] {
+            await model.processSample(reading(), now: time)
+            await model.activatePendingAdaptiveIfReady()
+            #expect(helper.commands == [.status, .start, .stop, .status])
+        }
+        await model.processSample(reading(), now: 28)
+        await model.activatePendingAdaptiveIfReady()
+        #expect(helper.commands == [.status, .start, .stop, .status, .status, .start])
         #expect(model.status.phase == .armed)
     }
 
@@ -521,9 +722,9 @@ struct PilotModelTests {
                    defaults: UserDefaults(suiteName: "FanPilotTests.\(UUID().uuidString)")!, uptime: uptime)
     }
 
-    private func reading(cpu: Double = 52, speed: Double = 1000, cpuKeys: Int = 12) -> Telemetry {
+    private func reading(cpu: Double = 52, speed: Double = 1000, cpuKeys: Int = 12, gpuKeys: Int = 2) -> Telemetry {
         Telemetry(date: .now, cpuSensors: .init(hottest: cpu, available: cpuKeys, total: 12),
-                  gpuSensors: .init(hottest: 49, available: 2, total: 2),
+                  gpuSensors: .init(hottest: 49, available: gpuKeys, total: 2),
                   fan: FanReading(actual: speed, target: speed, minimum: 1000, maximum: 4900, mode: 0),
                   identity: HardwareIdentity(model: "Mac16,10", systemVersion: "27.2.1", verified: true),
                   thermalState: .nominal)
@@ -558,11 +759,12 @@ private actor MonitorReaderStub: PilotTelemetryReader {
 @MainActor
 private final class HelperStub: FanHelperClient {
     private var replies: [HelperStatus?]
-    private let onRequest: @MainActor (HelperCommand) -> Void
+    private let onRequest: @MainActor (HelperCommand) async -> Void
     private(set) var commands: [HelperCommand] = []
     private(set) var profiles: [Profile] = []
+    private(set) var closeCount = 0
 
-    init(_ replies: [HelperStatus?], onRequest: @escaping @MainActor (HelperCommand) -> Void = { _ in }) {
+    init(_ replies: [HelperStatus?], onRequest: @escaping @MainActor (HelperCommand) async -> Void = { _ in }) {
         self.replies = replies
         self.onRequest = onRequest
     }
@@ -570,11 +772,12 @@ private final class HelperStub: FanHelperClient {
     func request(_ command: HelperCommand, profile: Profile) async -> HelperStatus? {
         commands.append(command)
         profiles.append(profile)
-        onRequest(command)
-        return replies.isEmpty ? nil : replies.removeFirst()
+        let reply = replies.isEmpty ? nil : replies.removeFirst()
+        await onRequest(command)
+        return reply
     }
 
-    func close() {}
+    func close() { closeCount += 1 }
 }
 
 @MainActor

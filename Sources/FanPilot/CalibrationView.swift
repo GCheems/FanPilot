@@ -25,12 +25,7 @@ struct CalibrationView: View {
         .frame(minWidth: 580, minHeight: 500)
         .background { WindowVisibilityReader(onChange: model.setCalibrationVisible) }
         .onDisappear {
-            model.setCalibrationVisible(false)
-            if session.stage == .running {
-                Task {
-                    await model.retryCalibrationRound("校准窗口已关闭，本轮采样已停止，已完成轮次已保留。")
-                }
-            }
+            Task { await model.closeCalibrationWindow() }
         }
         .confirmationDialog(
             "放弃本次全部校准进度？",

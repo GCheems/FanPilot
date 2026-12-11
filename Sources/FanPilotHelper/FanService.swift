@@ -38,6 +38,7 @@ final class FanService: @unchecked Sendable {
     private var probeDeadline: TimeInterval?
     private var probeTarget: Double?
     private var probeConditionsPending = false
+    private var adaptiveConditionsPending = false
     private var releaseAttempts = 0
 
     private var now: TimeInterval { uptime() }
@@ -140,10 +141,10 @@ final class FanService: @unchecked Sendable {
                 guard FanReading.isAutomaticMode(hardware.fanMode()) else {
                     return HelperStatus(.recovery, "尚未确认系统自动。若有其他风扇工具在控制，请先用原工具切回系统自动。", verified: verified)
                 }
-                if phase == .recovery {
-                    phase = .automatic
-                    message = ""
-                }
+                phase = .automatic
+                message = ""
+                probeConditionsPending = false
+                adaptiveConditionsPending = false
                 return HelperStatus(.automatic, message, verified: verified, automaticConfirmed: true)
             case .probe, .start:
                 guard let candidate = Profile(rawValue: rawProfile) else {
@@ -179,7 +180,8 @@ final class FanService: @unchecked Sendable {
     }
 
     private func status() -> HelperStatus {
-        let automaticConfirmed = phase == .automatic && owner == nil && ownership == nil &&
+        let automaticConfirmed = (phase == .automatic || phase == .blocked) &&
+            journalReady && owner == nil && ownership == nil &&
             FanReading.isAutomaticMode(hardware.fanMode())
         let snapshot = phase.isAdaptiveControl ? lastTelemetry.map {
             ControlSnapshot(telemetry: $0.reading, sampledAt: $0.sampledAt,
@@ -187,6 +189,7 @@ final class FanService: @unchecked Sendable {
         } : nil
         return HelperStatus(phase, temperatureWarning ?? message, verified: verified, rpm: ownership?.lastTarget,
                             automaticConfirmed: automaticConfirmed, probeConditionsPending: probeConditionsPending ? true : nil,
+                            adaptiveConditionsPending: adaptiveConditionsPending ? true : nil,
                             snapshot: snapshot)
     }
 
@@ -196,7 +199,7 @@ final class FanService: @unchecked Sendable {
                                 message.isEmpty ? "无法确认恢复或睡眠保护可用" : message)
         }
         if command == .start && !verified {
-            return HelperStatus(.blocked, "请先运行风扇自检")
+            return HelperStatus(.blocked, "需要重新运行风扇自检。", adaptiveConditionsPending: true)
         }
         if owner == client && command == .start && (phase == .armed || phase == .controlling) {
             self.profile = profile
@@ -211,15 +214,17 @@ final class FanService: @unchecked Sendable {
         }
         let sample = hardware.telemetry()
         guard sample.thermalState == .nominal || sample.thermalState == .fair else {
-            return HelperStatus(.blocked, "系统热压力较高，请在冷却后重试。", verified: verified,
-                                probeConditionsPending: command == .probe ? true : nil)
+            return waitForValidReadings(command, "系统热压力较高，请等待冷却。")
         }
         guard let raw = sample.controlTemperature else {
             let affected = incompleteTemperatureGroups(in: sample)
-            return HelperStatus(.blocked, "\(affected) 温度读数不完整，请在读数恢复后重试。", verified: verified,
-                                probeConditionsPending: command == .probe ? true : nil)
+            return waitForValidReadings(command, "\(affected) 温度读数不完整，请等待读数恢复。")
         }
-        guard let fan = sample.fan, fan.target != nil, hardware.verifyControlHardware(fan), fan.isAutomaticMode else {
+        guard let fan = sample.fan, fan.target != nil, fan.mode != nil,
+              fan.minimum != nil, fan.maximum != nil else {
+            return waitForValidReadings(command, "暂时无法读取风扇状态。")
+        }
+        guard hardware.verifyControlHardware(fan), fan.isAutomaticMode else {
             return HelperStatus(.blocked, "需要有效的风扇读数和系统自动风扇模式。", verified: verified)
         }
         if command == .probe && !fan.canRunProbe {
@@ -227,6 +232,7 @@ final class FanService: @unchecked Sendable {
                                 probeConditionsPending: true)
         }
         probeConditionsPending = false
+        adaptiveConditionsPending = false
         self.profile = profile
         owner = client
         ownerUID = uid
@@ -252,6 +258,12 @@ final class FanService: @unchecked Sendable {
         return status()
     }
 
+    private func waitForValidReadings(_ command: HelperCommand, _ detail: String) -> HelperStatus {
+        HelperStatus(.blocked, detail, verified: verified,
+                     probeConditionsPending: command == .probe ? true : nil,
+                     adaptiveConditionsPending: command == .start ? true : nil)
+    }
+
     private func tickOnQueue() {
         guard !sleeping else { return }
         if phase == .recovery, ownership != nil, releaseAttempts < 5 {
@@ -268,12 +280,17 @@ final class FanService: @unchecked Sendable {
         let sample = hardware.telemetry()
         let sampledAt = now
         guard sample.thermalState == .nominal || sample.thermalState == .fair else {
-            stop(message: "系统热压力较高，已交还 macOS", phase: .blocked, probeConditionsPending: phase == .probing)
+            stop(message: "系统热压力较高，已结束控制", phase: .blocked,
+                 probeConditionsPending: phase == .probing, adaptiveConditionsPending: phase.isAdaptiveControl)
             return
         }
-        guard let fan = sample.fan, let bounds = fan.bounds, let target = fan.target,
-              hardware.verifyControlHardware(fan) else {
-            stop(message: "风扇读数不可用，已结束控制", phase: .blocked)
+        guard let fan = sample.fan, let bounds = fan.bounds, let target = fan.target, fan.mode != nil else {
+            stop(message: "风扇读数暂时不可用，已结束控制", phase: .blocked,
+                 probeConditionsPending: phase == .probing, adaptiveConditionsPending: phase.isAdaptiveControl)
+            return
+        }
+        guard hardware.verifyControlHardware(fan) else {
+            stop(message: "风扇硬件状态不符合当前控制条件，已结束控制", phase: .blocked)
             return
         }
         if let ownership, fan.mode != 1 || !ownership.matches(target) {
@@ -288,7 +305,8 @@ final class FanService: @unchecked Sendable {
         if ownership != nil, adaptiveTemperature == nil,
            let hottest = sample.highestObservedTemperature, hottest >= ControlPolicy.emergencyTemperature {
             logger.warning("High temperature \(hottest, privacy: .public) °C with insufficient sensor coverage. Returning fan control to macOS.")
-            stop(message: "热点温度达到保护阈值且读数不足，风扇已交还 macOS", phase: .blocked)
+            stop(message: "热点温度达到保护阈值且读数不足，风扇已交还 macOS", phase: .blocked,
+                 adaptiveConditionsPending: true)
             return
         }
         lastTelemetry = (sample, sampledAt)
@@ -323,7 +341,8 @@ final class FanService: @unchecked Sendable {
         case .release:
             if isIncomplete {
                 logger.notice("Adaptive control ended due to incomplete \(affectedSensors, privacy: .public) temperatures.")
-                stop(message: "\(affectedSensors) 温度读数持续不完整，风扇已交还 macOS", phase: .blocked)
+                stop(message: "\(affectedSensors) 温度读数持续不完整，已结束控制", phase: .blocked,
+                     adaptiveConditionsPending: true)
                 return
             }
             let client = owner
@@ -432,13 +451,14 @@ final class FanService: @unchecked Sendable {
 
     private func stop(
         message: String = "", phase requestedPhase: ControlPhase = .automatic, retry: Bool = false,
-        probeConditionsPending: Bool = false
+        probeConditionsPending: Bool = false, adaptiveConditionsPending: Bool = false
     ) {
         owner = nil
         ownerUID = nil
         probeTarget = nil
         probeDeadline = nil
         self.probeConditionsPending = false
+        self.adaptiveConditionsPending = false
         verification = nil
         policy = ControlPolicy()
         lastTelemetry = nil
@@ -450,6 +470,7 @@ final class FanService: @unchecked Sendable {
             phase = requestedPhase
             self.message = message
             self.probeConditionsPending = probeConditionsPending
+            self.adaptiveConditionsPending = adaptiveConditionsPending
         } catch {
             self.phase = .recovery
             self.message = "尚未确认系统自动。\(error)"

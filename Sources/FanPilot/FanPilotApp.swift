@@ -101,8 +101,13 @@ final class PilotDelegate: NSObject, NSApplicationDelegate {
         if quitting { return .terminateLater }
         quitting = true
         Task {
-            await model.prepareToQuit()
-            sender.reply(toApplicationShouldTerminate: true)
+            let canQuit = await model.prepareToQuit()
+            sender.reply(toApplicationShouldTerminate: canQuit)
+            if !canQuit {
+                quitting = false
+                showWindow("monitor")
+                sender.activate()
+            }
         }
         return .terminateLater
     }

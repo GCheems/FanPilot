@@ -133,6 +133,7 @@ public struct ControlPolicy: Sendable {
         if raw >= Self.emergencyTemperature {
             controlTemperature = raw
             fallingSince = nil
+            if commanded == nil && systemRPM >= bounds.maximum { return .hold }
             return commanded == bounds.maximum ? .hold : .set(bounds.maximum)
         }
 

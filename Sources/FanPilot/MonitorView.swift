@@ -341,8 +341,10 @@ struct MonitorView: View {
         let adaptiveSelected = model.isAdaptiveActive
         let currentSelection: ControlSelection? = if model.destructiveState {
             nil
+        } else if adaptiveSelected {
+            .adaptive
         } else {
-            adaptiveSelected ? .adaptive : .automatic
+            displayedSample?.fan?.isAutomaticMode == true ? .automatic : nil
         }
         let controlsLocked = monitorVisible != true || model.busy || model.calibration.stage == .running || model.destructiveState
 
@@ -362,6 +364,7 @@ struct MonitorView: View {
                         return controlsLocked || (!adaptiveSelected && !model.canRequestControl)
                     }
                 },
+                allowsReselect: { $0 == .automatic },
                 onSelect: { next in
                     switch next {
                     case .automatic:

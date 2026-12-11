@@ -18,6 +18,8 @@ final class PilotModel {
     private static let externalManualPrompt = "检测到外部手动模式，请先用原控制工具切回系统自动。"
     private static let controllerPrompt = "请先退出 Macs Fan Control 或其他正在运行的风扇工具。"
     private static let waitingForProbePrompt = "等待读数有效、系统热压力和风扇转速回落后，将自动自检并开启自适应。"
+    private static let waitingForReadingsPrompt = "风扇处于系统自动，且读数和热压力连续稳定 8 秒后，将重试自适应。"
+    private nonisolated static let stableReadingDuration: TimeInterval = 8
     private static let adaptiveRetryDelays: [TimeInterval] = [5, 15, 30]
     private static let startupAutomaticKey = "startupUsesSystemAutomatic"
 
@@ -53,11 +55,14 @@ final class PilotModel {
     @ObservationIgnored private var usageEpoch: UInt64 = 0
     @ObservationIgnored private var visibleMonitors: Set<UUID> = []
     @ObservationIgnored private var calibrationVisible = false
+    @ObservationIgnored private var calibrationWindowRevision = 0
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var controlWritePending = false
     @ObservationIgnored private var session = false {
         didSet { if session && !oldValue { wakeMonitor() } }
     }
     @ObservationIgnored private var afterProbe: ProbePurpose?
+    @ObservationIgnored private var adaptiveToResume: ProbePurpose?
     private var pendingAdaptive: PendingAdaptive?
     @ObservationIgnored private var sleepObserver: NSObjectProtocol?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
@@ -71,12 +76,30 @@ final class PilotModel {
     @ObservationIgnored private var lastApprovalCheck: TimeInterval = -.infinity
 
     private enum ProbePurpose { case adaptive(Profile, recommended: Bool = false), calibration }
+    private enum AdaptiveWait { case approval, probe, stableReadings }
 
     private struct PendingAdaptive {
         var recommendedProfile: Profile?
-        var waitsForProbe = false
+        var wait: AdaptiveWait?
         var retryAt: TimeInterval = -.infinity
         var retryCount = 0
+        var firstReadyAt: TimeInterval?
+        var lastReadyAt: TimeInterval?
+
+        var hasStableReadings: Bool {
+            guard let firstReadyAt, let lastReadyAt else { return false }
+            return lastReadyAt - firstReadyAt >= PilotModel.stableReadingDuration
+        }
+
+        mutating func observeReadiness(_ ready: Bool, now: TimeInterval) {
+            guard ready else {
+                firstReadyAt = nil
+                lastReadyAt = nil
+                return
+            }
+            if lastReadyAt.map({ !(0...6).contains(now - $0) }) ?? true { firstReadyAt = now }
+            lastReadyAt = now
+        }
     }
 
     init(
@@ -130,7 +153,7 @@ final class PilotModel {
     var isAdaptiveActive: Bool {
         status.phase.isAdaptiveControl || status.phase == .probing
     }
-    var isWaitingForAdaptive: Bool { pendingAdaptive?.waitsForProbe == true }
+    var isWaitingForAdaptive: Bool { pendingAdaptive?.wait != nil }
     var controlTemperature: Double? {
         guard status.phase.isAdaptiveControl, let snapshot = status.snapshot,
               (0...4).contains(uptime() - snapshot.sampledAt) else { return nil }
@@ -156,9 +179,25 @@ final class PilotModel {
         wakeMonitor()
     }
 
+    func closeCalibrationWindow() async {
+        setCalibrationVisible(false)
+        calibrationWindowRevision += 1
+        if calibration.stage == .running {
+            await retryCalibrationRound("校准窗口已关闭，本轮采样已停止，已完成轮次已保留。")
+        } else if case .calibration = afterProbe {
+            await stopControl(requireConfirmation: true)
+        }
+    }
+
     var activeMessage: String {
         if !message.isEmpty { return message }
-        return destructiveState ? "尚未确认风扇由系统自动控制。" : ""
+        if destructiveState { return "尚未确认风扇由系统自动控制。" }
+        switch pendingAdaptive?.wait {
+        case .approval: return approval == .enabled ? "等待读数有效后将继续开启自适应。" : Self.approvalPrompt
+        case .probe: return Self.waitingForProbePrompt
+        case .stableReadings: return Self.waitingForReadingsPrompt
+        case nil: return ""
+        }
     }
 
     var modeText: String {
@@ -183,31 +222,12 @@ final class PilotModel {
         sleepObserver = workspaceCenter.addObserver(
             forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.isAsleep = true
-                self.needsHistoryBreak = true
-                self.smoothedMenuTemperature = nil
-                self.resetCPUUsage()
-                self.fanSpeedTier = nil
-                self.wakeMonitor()
-                self.calibration.resetCooldown()
-                if self.calibration.stage == .running {
-                    self.calibration.retryCurrentRound("睡眠已中断本轮采样，可冷却后重测本轮。")
-                }
-                await self.stopControl()
-            }
+            Task { @MainActor in await self?.suspendForSleep() }
         }
         wakeObserver = workspaceCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                await self.reader.reopen()
-                self.lastDataUptime = nil
-                self.isAsleep = false
-                self.wakeMonitor()
-            }
+            Task { @MainActor in await self?.resumeAfterWake() }
         }
         quitObserver = workspaceCenter.addObserver(
             forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
@@ -245,12 +265,42 @@ final class PilotModel {
         }
     }
 
+    func suspendForSleep() async {
+        guard !isAsleep else { return }
+        isAsleep = true
+        needsHistoryBreak = true
+        smoothedMenuTemperature = nil
+        resetCPUUsage()
+        fanSpeedTier = nil
+        wakeMonitor()
+        calibration.resetCooldown()
+        if calibration.stage == .running {
+            calibration.retryCurrentRound("睡眠已中断本轮采样，可冷却后重测本轮。")
+        } else if status.phase.isAdaptiveControl {
+            deferAdaptive(.adaptive(profile), until: .stableReadings, message: Self.waitingForReadingsPrompt)
+        } else if let purpose = afterProbe ?? adaptiveToResume {
+            deferAdaptive(purpose, until: .stableReadings, message: Self.waitingForReadingsPrompt)
+        }
+        pendingAdaptive?.observeReadiness(false, now: uptime())
+        await stopControl(preserveAdaptiveRequest: true)
+    }
+
+    func resumeAfterWake() async {
+        await reader.reopen()
+        lastDataUptime = nil
+        isAsleep = false
+        wakeMonitor()
+    }
+
     func refreshApproval() {
         let previous = approval
         approval = daemon.status
         lastApprovalCheck = ProcessInfo.processInfo.systemUptime
         if approval == .enabled && (previous == .requiresApproval || message == Self.approvalPrompt) {
-            message = "后台授权已生效，现在可以启用自适应调速。"
+            message = pendingAdaptive == nil
+                ? "后台授权已生效，现在可以启用自适应调速。"
+                : "后台授权已生效。等待读数有效后将继续开启自适应。"
+            wakeMonitor()
         }
     }
 
@@ -279,11 +329,13 @@ final class PilotModel {
     }
 
     func enableAdaptive() async {
+        guard canRequestControl, !isAsleep, calibration.stage != .running, status.phase != .probing else { return }
         pendingAdaptive = nil
         await prepareControl(.adaptive(profile))
     }
 
     func prepareCalibration() async {
+        guard calibration.stage == .ready else { return }
         pendingAdaptive = nil
         await prepareControl(.calibration)
     }
@@ -330,20 +382,21 @@ final class PilotModel {
     }
 
     @discardableResult
-    func stopControl(requireConfirmation: Bool = false) async -> Bool {
-        pendingAdaptive = nil
+    func stopControl(requireConfirmation: Bool = false, preserveAdaptiveRequest: Bool = false) async -> Bool {
+        if !preserveAdaptiveRequest { pendingAdaptive = nil }
+        adaptiveToResume = nil
         generation += 1
         let revision = generation
         afterProbe = nil
         controlBusy = true
         defer { if generation == revision { controlBusy = false } }
 
-        let needsReply = requireConfirmation || session || destructiveState || isAdaptiveActive
+        let needsReply = requireConfirmation || mayHaveControl
         if needsReply {
             let reply = await helper.request(.stop)
             guard generation == revision else { return false }
-            guard let reply, reply.phase == .automatic,
-                  !requireConfirmation || reply.automaticConfirmed == true else {
+            controlWritePending = false
+            guard let reply, reply.phase == .automatic, reply.automaticConfirmed == true else {
                 let detail = reply.flatMap { $0.message.isEmpty ? nil : $0.message }
                 let fallback = reply?.phase == .automatic
                     ? "辅助进程未提供风扇模式回读。请更新 FanPilot 后重试。"
@@ -364,10 +417,11 @@ final class PilotModel {
         return true
     }
 
-    func prepareToQuit() async {
+    private var mayHaveControl: Bool { session || destructiveState || isAdaptiveActive || controlWritePending }
+
+    func prepareToQuit() async -> Bool {
         if calibration.stage == .running { calibration.cancel() }
-        await stopControl()
-        helper.close()
+        return await stopControl()
     }
 
     func resetCalibration() {
@@ -388,6 +442,7 @@ final class PilotModel {
         guard !busy, hardwareVerified, calibration.stage == .ready else { return }
         pendingAdaptive = nil
         let mode = calibration.mode
+        let windowRevision = calibrationWindowRevision
         if mode == .system && (session || status.phase == .recovery) {
             guard await stopControl() else { return }
         }
@@ -397,7 +452,8 @@ final class PilotModel {
         let reading = await reader.read()
         guard revision == generation else { return }
         controlBusy = false
-        guard !busy, !isAsleep, calibration.mode == mode, calibration.stage == .ready else { return }
+        guard !busy, !isAsleep, calibrationWindowRevision == windowRevision,
+              calibration.mode == mode, calibration.stage == .ready else { return }
         if mode != .system, !status.verified {
             message = "请运行风扇自检，再开始本轮校准。"
             return
@@ -410,7 +466,7 @@ final class PilotModel {
         wakeMonitor()
         if let testProfile = mode.profile {
             let accepted = await startSession(testProfile)
-            if !accepted {
+            if !accepted && calibration.stage == .running {
                 calibration.retryCurrentRound(message.isEmpty ? "无法启动本轮自适应控制。" : message)
                 await stopControl()
             }
@@ -471,30 +527,33 @@ final class PilotModel {
 
     func activatePendingAdaptiveIfReady() async {
         guard let pending = pendingAdaptive, approval == .enabled, canRequestControl, !isAsleep,
-              uptime() >= pending.retryAt, let reading = automaticControlReading,
-              !pending.waitsForProbe || reading.fan.canRunProbe else { return }
+              calibration.stage != .running, !isAdaptiveActive,
+              uptime() >= pending.retryAt, let fan = automaticControlFan,
+              pending.wait != .probe || fan.canRunProbe,
+              pending.wait != .stableReadings || pending.hasStableReadings else { return }
 
         pendingAdaptive = nil
         let recommended = pending.recommendedProfile
         await prepareControl(.adaptive(recommended ?? profile, recommended: recommended != nil), retrying: pending)
     }
 
-    private var automaticControlReading: (temperature: Double, fan: FanReading)? {
-        guard let sample, let temperature = sample.controlTemperature, let fan = sample.fan,
-              fan.isAutomaticMode, fan.target != nil,
+    private var automaticControlFan: FanReading? {
+        guard let sample, sample.controlTemperature != nil, let fan = sample.fan,
+              fan.isAutomaticMode, fan.target != nil, fan.bounds != nil,
               sample.thermalState == .nominal || sample.thermalState == .fair else { return nil }
-        return (temperature, fan)
+        return fan
     }
 
-    private func deferProbeIfAdaptive(_ purpose: ProbePurpose) -> Bool {
+    @discardableResult
+    private func deferAdaptive(_ purpose: ProbePurpose, until wait: AdaptiveWait, message: String) -> Bool {
         guard case .adaptive(let selected, let recommended) = purpose else { return false }
-        pendingAdaptive = PendingAdaptive(recommendedProfile: recommended ? selected : nil, waitsForProbe: true)
-        message = Self.waitingForProbePrompt
+        pendingAdaptive = PendingAdaptive(recommendedProfile: recommended ? selected : nil, wait: wait)
+        self.message = message
         return true
     }
 
     private func prepareControl(_ purpose: ProbePurpose, retrying pending: PendingAdaptive? = nil) async {
-        guard canRequestControl, !isAsleep, status.phase != .probing else { return }
+        guard canRequestControl, !isAsleep, status.phase != .probing, calibration.stage != .running else { return }
         if controllerDetected {
             message = Self.controllerPrompt
             return
@@ -524,14 +583,20 @@ final class PilotModel {
             }
             if approval != .enabled {
                 message = Self.approvalPrompt
+                deferAdaptive(purpose, until: .approval, message: Self.approvalPrompt)
                 return
             }
         }
         controlBusy = true
         generation += 1
         let revision = generation
+        let windowRevision = calibrationWindowRevision
         let current = await helper.request(.status)
         guard revision == generation else { return }
+        if case .calibration = purpose, calibrationWindowRevision != windowRevision {
+            controlBusy = false
+            return
+        }
         guard let current else {
             controlBusy = false
             if session || isAdaptiveActive {
@@ -561,26 +626,32 @@ final class PilotModel {
             await completePreparation(purpose)
             return
         }
-        let canProbe = automaticControlReading.map { $0.fan.canRunProbe } ?? false
-        if !canProbe && deferProbeIfAdaptive(purpose) {
+        if automaticControlFan?.canRunProbe != true &&
+            deferAdaptive(purpose, until: .probe, message: Self.waitingForProbePrompt) {
             controlBusy = false
             return
         }
         let candidate: Profile = if case .adaptive(let selected, _) = purpose { selected } else { profile }
+        afterProbe = purpose
+        controlWritePending = true
         let response = await helper.request(.probe, profile: candidate)
         guard revision == generation else { return }
+        controlWritePending = false
         controlBusy = false
-        if response?.probeConditionsPending == true && deferProbeIfAdaptive(purpose) { return }
         status = response ?? HelperStatus(.recovery, "无法确认风扇自检状态，请重试确认系统自动。")
         message = status.message
         session = status.phase == .probing || status.phase == .recovery
-        afterProbe = status.phase == .probing ? purpose : nil
+        afterProbe = session ? purpose : nil
+        if response == nil, case .adaptive = purpose { adaptiveToResume = purpose }
+        if response?.probeConditionsPending == true {
+            deferAdaptive(purpose, until: .probe, message: Self.waitingForProbePrompt)
+        }
     }
 
     private func completePreparation(_ purpose: ProbePurpose) async {
         switch purpose {
         case .adaptive(let selected, let recommended):
-            guard await startSession(selected) else { return }
+            guard await startSession(selected, retrying: purpose) else { return }
             defaults.set(false, forKey: Self.startupAutomaticKey)
             if recommended {
                 saveProfile(selected)
@@ -593,18 +664,24 @@ final class PilotModel {
         }
     }
 
-    private func startSession(_ selected: Profile) async -> Bool {
+    private func startSession(_ selected: Profile, retrying purpose: ProbePurpose? = nil) async -> Bool {
         guard !busy else { return false }
         controlBusy = true
         generation += 1
         let revision = generation
+        controlWritePending = true
         let next = await helper.request(.start, profile: selected)
         guard revision == generation else { return false }
+        controlWritePending = false
         controlBusy = false
+        if next == nil { adaptiveToResume = purpose }
         status = next ?? HelperStatus(.recovery, "无法确认风扇是否启动控制，请重试确认系统自动。")
         message = status.message
         let accepted = status.phase.isAdaptiveControl
         session = accepted || status.phase == .recovery
+        if let purpose, status.adaptiveConditionsPending == true {
+            deferAdaptive(purpose, until: .stableReadings, message: "\(status.message) \(Self.waitingForReadingsPrompt)")
+        }
         return accepted
     }
 
@@ -688,6 +765,10 @@ final class PilotModel {
         let revision = generation
         if refreshControl && session && !busy { _ = await refreshSession() }
         guard !isAsleep, generation == revision else { return }
+        if pendingAdaptive?.wait == .stableReadings {
+            let belowEmergency = reading.controlTemperature.map { $0 < ControlPolicy.emergencyTemperature } == true
+            pendingAdaptive?.observeReadiness(automaticControlFan != nil && belowEmergency, now: now)
+        }
         if !busy, calibration.stage == .running {
             let completed = calibration.sample(reading, now: now, controlPhase: status.phase)
             if calibration.stage != .running {
@@ -705,9 +786,19 @@ final class PilotModel {
         let next = await helper.request(.status)
         guard revision == generation else { return nil }
         let wasRecovering = destructiveState
+        let wasAdaptive = status.phase.isAdaptiveControl && calibration.stage != .running
+        let probeIntent: ProbePurpose? = if case .adaptive = afterProbe { afterProbe } else { nil }
+        let adaptive = adaptiveToResume ?? (wasAdaptive ? .adaptive(profile) : probeIntent)
         // Loss of the session is resolved only by a fresh automatic-mode readback.
         if wasRecovering, let next, next.phase != .recovery,
-           !(next.phase == .automatic && next.automaticConfirmed == true) { return nil }
+           !((next.phase == .automatic || next.phase == .blocked) && next.automaticConfirmed == true) { return nil }
+        if let adaptive, next == nil ||
+            (next?.adaptiveConditionsPending == true && next?.automaticConfirmed != true) {
+            adaptiveToResume = adaptive
+            status = HelperStatus(.recovery, "正在等待辅助进程确认风扇已恢复系统自动。")
+            message = status.message
+            return nil
+        }
         let previousMessage = status.message
         status = next ?? HelperStatus(.recovery, "辅助进程连接中断，正在等待确认系统恢复。")
         if wasRecovering || (status.message != previousMessage && (!status.message.isEmpty || message == previousMessage)) {
@@ -717,8 +808,15 @@ final class PilotModel {
         session = false
         let purpose = afterProbe
         afterProbe = nil
-        if let purpose, status.probeConditionsPending == true && deferProbeIfAdaptive(purpose) { return nil }
-        if status.verified && status.phase == .automatic, let purpose {
+        if let purpose, status.probeConditionsPending == true,
+           deferAdaptive(purpose, until: .probe, message: Self.waitingForProbePrompt) { return nil }
+        if let adaptive, status.automaticConfirmed == true,
+            (status.adaptiveConditionsPending == true || (wasRecovering && status.phase == .automatic)) {
+            deferAdaptive(adaptive, until: .stableReadings,
+                          message: [status.message, Self.waitingForReadingsPrompt].filter { !$0.isEmpty }.joined(separator: " "))
+        }
+        adaptiveToResume = nil
+        if !wasRecovering && status.verified && status.phase == .automatic, let purpose {
             await completePreparation(purpose)
         }
         return nil

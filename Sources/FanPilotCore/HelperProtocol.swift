@@ -36,12 +36,14 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     public let automaticConfirmed: Bool?
     // A probe was deferred, or was safely released, because telemetry was temporarily unsuitable.
     public let probeConditionsPending: Bool?
+    // An adaptive request can be retried once the app verifies stable operating conditions.
+    public let adaptiveConditionsPending: Bool?
     public let snapshot: ControlSnapshot?
 
     public init(
         _ phase: ControlPhase, _ message: String = "", verified: Bool = false,
         rpm: Double? = nil, automaticConfirmed: Bool? = nil, probeConditionsPending: Bool? = nil,
-        snapshot: ControlSnapshot? = nil
+        adaptiveConditionsPending: Bool? = nil, snapshot: ControlSnapshot? = nil
     ) {
         self.phase = phase
         self.message = message
@@ -49,6 +51,7 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         requestedRPM = rpm
         self.automaticConfirmed = automaticConfirmed
         self.probeConditionsPending = probeConditionsPending
+        self.adaptiveConditionsPending = adaptiveConditionsPending
         self.snapshot = snapshot
     }
 
