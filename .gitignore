@@ -2,3 +2,26 @@
 .swiftpm/
 dist/
 .DS_Store
+xcuserdata/
+
+# Local builds and diagnostics
+*.app/
+*.xcarchive/
+*.dSYM/
+*.dmg
+*.pkg
+*.zip
+*.ips
+*.crash
+*.log
+
+# Local signing material
+*.cer
+*.certSigningRequest
+*.p8
+*.p12
+*.pfx
+*.pem
+*.key
+*.mobileprovision
+*.provisionprofile

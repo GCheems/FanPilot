@@ -2,7 +2,7 @@
 
 FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。它显示 CPU 和 GPU 热点、CPU 使用率、实际和目标转速，并提供静音、均衡、狂暴三档自适应曲线和本机校准。
 
-[FanPilot 1.0 源码发布](https://github.com/GCheems/FanPilot/releases/tag/v1.0) · [实机验收记录](ACCEPTANCE.md) · [MIT 许可证](LICENSE)
+[实机验收记录](docs/ACCEPTANCE.md) · [贡献指南](CONTRIBUTING.md) · [历史源码发布](https://github.com/GCheems/FanPilot/releases) · [MIT 许可证](LICENSE)
 
 ## 支持范围
 
@@ -16,19 +16,26 @@ FanPilot 是 macOS 菜单栏温度监测和风扇控制应用。它显示 CPU �
 
 ## 从源码构建
 
-使用 Xcode 27 或更新版本，并在钥匙串中准备有效的 Apple Development 签名证书。在 Xcode 的账户设置中登录 Apple 账号后，可从团队的证书管理界面创建证书。
+使用 Xcode 27 或更新版本。运行测试和只读硬件检查可直接使用 SwiftPM，无需 Apple 开发者签名。
 
 ```sh
 git clone https://github.com/GCheems/FanPilot.git
 cd FanPilot
 ./Packaging/swiftpm.sh test
-./Packaging/build-app.sh
-./dist/FanPilot.app/Contents/MacOS/FanPilot --inspect
+./Packaging/swiftpm.sh run FanPilot --inspect
 ```
 
-打包脚本使用同一团队的证书签名应用及辅助进程。默认选择钥匙串中的第一个有效 Apple Development 证书。若有多个证书，可用 `security find-identity -v -p codesigning` 查看身份，再通过 `FANPILOT_SIGNING_IDENTITY` 指定其完整名称或指纹。构建缓存写入 `.build`，可安装的应用写入 `dist/FanPilot.app`。
+`--inspect` 读取温度、传感器覆盖数、转速和机型匹配状态，无需安装或授权后台助手。
 
-`--inspect` 仅执行本机硬件读取，输出温度、各组温度键覆盖数、转速和硬件匹配状态。
+要生成可安装的应用，请在本机钥匙串中配置有效的 Apple Development 签名证书。可在 Xcode 的账户设置中登录 Apple 账号后，从团队的证书管理界面创建证书。
+
+```sh
+./Packaging/build-app.sh
+```
+
+打包脚本使用同一团队的证书签名应用及辅助进程。默认选择钥匙串中的第一个有效 Apple Development 证书。若有多个证书，可用 `security find-identity -v -p codesigning` 查看可用身份，再通过环境变量 `FANPILOT_SIGNING_IDENTITY` 指定其完整名称或指纹。
+
+构建缓存和签名包分别保存在 Git 忽略的 `.build/` 和 `dist/`。本仓库发布源码，`dist/FanPilot.app` 供本机安装。签名包里的证书主题和 Team ID 可被读取。
 
 ## 安装和使用
 
@@ -53,10 +60,10 @@ cd FanPilot
 
 向导对比末三分钟的 CPU 和 GPU 热点 P95、平均实际转速和任务完成量。在 CPU P95 不高于 85 °C、吞吐达到系统自动基线 97% 的候选中，推荐平均转速最低的一轮。临近门槛时可复测单轮，确认「应用推荐」后生效。不同任务、室温和摆放方式可能需要分别校准。
 
-## 卸载
+## 更新和卸载
 
-先切回「系统自动」并确认菜单栏状态。打开「更多操作」，选择「移除后台授权」，然后退出 FanPilot，把应用移到废纸篓。辅助进程的恢复日志使用系统的统一日志，分类为 `com.fanpilot.local`。需要重新验证时，可以再次安装并完成首次自检。
+更新或卸载前，先切回「系统自动」并确认菜单栏状态，再在「更多操作」中选择「移除后台授权」，然后退出 FanPilot。更新时将新构建的应用放入「应用程序」，打开后重新启用自适应，让 macOS 加载同版本的 Helper。卸载时可将应用移到废纸篓。
 
 ## 反馈
 
-请附上 Mac 机型、macOS 版本与构建号、复现步骤，以及相关的 `--inspect` 输出或统一日志。提交前可检查日志中是否含有个人信息。 [GitHub Issues](https://github.com/GCheems/FanPilot/issues)
+提交问题时请附上 FanPilot 版本、Mac 机型、macOS 版本与构建号，以及复现步骤。贡献指南列出了只读检查和筛选日志的命令。 [贡献指南](CONTRIBUTING.md#报告问题) · [GitHub Issues](https://github.com/GCheems/FanPilot/issues)
