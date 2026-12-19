@@ -15,7 +15,7 @@ FanPilot requires macOS 27.0 or later. Hardware testing to date has been on a Ma
 | CPU usage | CPU usage sampling in the monitor is available across Mac models. |
 | Fan monitoring | On Macs with fans, FanPilot displays available data for the first fan when the SMC provides compatible readings. |
 | CPU and GPU hotspots | The current temperature sensor keys are configured for the Mac mini with M4 (`Mac16,10`). |
-| Adaptive fan control and calibration | Enabled on the verified Mac mini with M4 (`Mac16,10`) running macOS 27.2.1, build `26B131`. FanPilot checks sensor and fan status before taking control. |
+| Adaptive fan control and calibration | Enabled only on Mac mini with M4 (`Mac16,10`) running macOS 27.2.1 build `26B131` or macOS 27.3 build `26C62`. FanPilot checks sensors, fan status, and its self-test before taking control. The 27.3 build has passed a local self-test and handoff to system automatic; long-term operation remains to be observed. |
 
 Active fan control uses the System Management Controller (SMC) through a privileged helper that needs macOS approval. Other configurations run in read-only mode. Use `--inspect` below to check which temperature and fan readings are available on your Mac.
 

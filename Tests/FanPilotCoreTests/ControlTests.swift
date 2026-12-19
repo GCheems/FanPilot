@@ -65,6 +65,14 @@ struct ControlTests {
         #expect(newerOS.mismatchSummary?.contains("27.3.0") == true)
     }
 
+    @Test func controlSupportIsLimitedToKnownModelAndBuildPairs() {
+        #expect(HardwareIdentity.supportsControl(model: "Mac16,10", systemVersion: "27.2.1", build: "26B131"))
+        #expect(HardwareIdentity.supportsControl(model: "Mac16,10", systemVersion: "27.3.0", build: "26C62"))
+        #expect(!HardwareIdentity.supportsControl(model: "Mac16,10", systemVersion: "27.3.0", build: "26C10"))
+        #expect(!HardwareIdentity.supportsControl(model: "Mac16,10", systemVersion: "27.3.1", build: "26C62"))
+        #expect(!HardwareIdentity.supportsControl(model: "Mac15,6", systemVersion: "27.3.0", build: "26C62"))
+    }
+
     @Test func dwellAndHigherSystemRequest() {
         var control = ControlPolicy()
         #expect(evaluate(&control, at: 0, raw: 80) == .hold)

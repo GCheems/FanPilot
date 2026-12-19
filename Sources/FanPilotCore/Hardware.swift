@@ -104,8 +104,14 @@ public struct HardwareIdentity: Codable, Equatable, Sendable {
         let versionString = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
         return Self(
             model: model, systemVersion: versionString, build: build,
-            verified: model == "Mac16,10" && versionString == "27.2.1" && build == "26B131"
+            verified: supportsControl(model: model, systemVersion: versionString, build: build)
         )
+    }
+
+    static func supportsControl(model: String, systemVersion: String, build: String) -> Bool {
+        guard model == "Mac16,10" else { return false }
+        return (systemVersion == "27.2.1" && build == "26B131") ||
+            (systemVersion == "27.3.0" && build == "26C62")
     }
 
     private static func systemString(_ name: String) -> String {
